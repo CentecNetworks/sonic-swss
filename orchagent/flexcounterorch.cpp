@@ -68,6 +68,7 @@ extern string gMySwitchType;
 #define SWITCH_KEY                  "SWITCH"
 #define HA_SET_KEY                  "HA_SET"
 #define COPP_STATS_KEY               "COPP_STATS"
+#define LLR_KEY                     "LLR"
 
 unordered_map<string, string> flexCounterGroupMap =
 {
@@ -102,6 +103,7 @@ unordered_map<string, string> flexCounterGroupMap =
     {SWITCH_KEY, SWITCH_STAT_COUNTER_FLEX_COUNTER_GROUP},
     {HA_SET_KEY, HA_SET_STAT_COUNTER_FLEX_COUNTER_GROUP},
     {COPP_STATS_KEY, COPP_STATS_COUNTER_FLEX_COUNTER_GROUP},
+    {LLR_KEY, LLR_PORT_STAT_COUNTER_FLEX_COUNTER_GROUP}
 };
 
 
@@ -284,6 +286,11 @@ void FlexCounterOrch::doTask(Consumer &consumer)
                             gPortsOrch->generateQueueMap(getQueueConfigurations());
                             m_wred_queue_counter_enabled = true;
                             gPortsOrch->addWredQueueFlexCounters(getQueueConfigurations());
+                        }
+                        else if (key == LLR_KEY)
+                        {
+                            gPortsOrch->generateLlrPortCounterMap();
+                            m_llr_port_counter_enabled = true;
                         }
                     }
                     if(gIntfsOrch && (key == RIF_KEY) && (value == "enable"))
