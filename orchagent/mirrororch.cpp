@@ -35,6 +35,11 @@
 #define MIRROR_SESSION_SAMPLE_RATE          "sample_rate"
 #define MIRROR_SESSION_TRUNCATE_SIZE        "truncate_size"
 
+// Range parity with sonic-mirror-session.yang: truncate_size is 0 (disabled)
+// or 64..9216.
+#define MIRROR_SESSION_TRUNCATE_SIZE_MIN    64
+#define MIRROR_SESSION_TRUNCATE_SIZE_MAX    9216
+
 #define MIRROR_SESSION_DEFAULT_VLAN_PRI 0
 #define MIRROR_SESSION_DEFAULT_VLAN_CFI 0
 #define MIRROR_SESSION_IP_HDR_VER_4     4
@@ -411,6 +416,17 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
     string platform = getenv("platform") ? getenv("platform") : "";
     MirrorEntry entry(platform);
 
+    // Balance a policer reference taken during parsing when the entry is
+    // rejected afterwards; entry.policer is cleared to keep deleteEntry (if
+    // ever reached) from double-releasing.
+    auto releasePolicerRef = [this, &entry]() {
+        if (!entry.policer.empty())
+        {
+            m_policerOrch->decreaseRefCount(entry.policer);
+            entry.policer.clear();
+        }
+    };
+
     for (auto i : data)
     {
         try {
@@ -442,6 +458,7 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
                 if (entry.queue >= m_maxNumTC)
                 {
                     SWSS_LOG_ERROR("Failed to get valid queue %s", fvValue(i).c_str());
+                    releasePolicerRef();
                     return task_process_status::task_invalid_entry;
                 }
             }
@@ -462,6 +479,7 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
                 if (!validateSrcPortList(fvValue(i)))
                 {
                     SWSS_LOG_ERROR("Failed to get valid source port list %s", fvValue(i).c_str());
+                    releasePolicerRef();
                     return task_process_status::task_invalid_entry;
                 }
                 entry.src_port = fvValue(i);
@@ -471,6 +489,7 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
                 if (!validateDstPort(fvValue(i)))
                 {
                     SWSS_LOG_ERROR("Failed to get valid destination port %s", fvValue(i).c_str());
+                    releasePolicerRef();
                     return task_process_status::task_invalid_entry;
                 }
                 entry.dst_port = fvValue(i);
@@ -481,6 +500,7 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
                         || fvValue(i) == MIRROR_BOTH_DIRECTION))
                 {
                     SWSS_LOG_ERROR("Failed to get valid direction %s", fvValue(i).c_str());
+                    releasePolicerRef();
                     return task_process_status::task_invalid_entry;
                 }
                 entry.direction = fvValue(i);
@@ -500,27 +520,43 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
             }
             else if (fvField(i) == MIRROR_SESSION_TRUNCATE_SIZE)
             {
+                // 0 disables truncation, otherwise 64..9216 (YANG parity,
+                // enforced here because direct DB writes bypass YANG).
                 try {
-                    entry.truncate_size = to_uint<uint32_t>(fvValue(i));
+                    entry.truncate_size = to_uint<uint16_t>(fvValue(i));
+                    if (entry.truncate_size != 0 &&
+                        (entry.truncate_size < MIRROR_SESSION_TRUNCATE_SIZE_MIN ||
+                         entry.truncate_size > MIRROR_SESSION_TRUNCATE_SIZE_MAX))
+                    {
+                        SWSS_LOG_ERROR("truncate_size for session %s must be 0 or in range %d..%d",
+                                       key.c_str(), MIRROR_SESSION_TRUNCATE_SIZE_MIN,
+                                       MIRROR_SESSION_TRUNCATE_SIZE_MAX);
+                        releasePolicerRef();
+                        return task_process_status::task_invalid_entry;
+                    }
                 } catch (const exception& e) {
                     SWSS_LOG_ERROR("Invalid truncate_size for session %s: %s", key.c_str(), e.what());
+                    releasePolicerRef();
                     return task_process_status::task_invalid_entry;
                 }
             }
             else
             {
                 SWSS_LOG_ERROR("Failed to parse session %s configuration. Unknown attribute %s", key.c_str(), fvField(i).c_str());
+                releasePolicerRef();
                 return task_process_status::task_invalid_entry;
             }
         }
         catch (const exception& e)
         {
             SWSS_LOG_ERROR("Failed to parse session %s attribute %s error: %s.", key.c_str(), fvField(i).c_str(), e.what());
+            releasePolicerRef();
             return task_process_status::task_invalid_entry;
         }
         catch (...)
         {
             SWSS_LOG_ERROR("Failed to parse session %s attribute %s. Unknown error has been occurred", key.c_str(), fvField(i).c_str());
+            releasePolicerRef();
             return task_process_status::task_failed;
         }
     }
@@ -528,17 +564,27 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
     if (src_ip_initialized && dst_ip_initialized && entry.srcIp.getIp().family != entry.dstIp.getIp().family)
     {
         SWSS_LOG_ERROR("Address family of source and destination IPs is different");
+        releasePolicerRef();
         return task_process_status::task_invalid_entry;
     }
 
-    // If a truncate size is configured, without an explicit sample rate,
-    // default the rate to 1 (sample every packet) so a samplepacket object
-    // is still created to carry the truncation.
-    if (entry.truncate_size > 0 && entry.sample_rate == 0)
+    // Default to BOTH when source ports are configured without an explicit
+    // direction, matching the CLI default; otherwise the session would be
+    // activated without any port binding and mirror no traffic.
+    if (!entry.src_port.empty() && entry.direction.empty())
     {
-        entry.sample_rate = 1;
-        SWSS_LOG_NOTICE("Truncate size configured without sample rate for session %s; "
-                        "defaulting sample rate to 1", key.c_str());
+        entry.direction = MIRROR_BOTH_DIRECTION;
+    }
+
+    // truncate_size and sample_rate are mutually exclusive (the samplepacket
+    // path conflicts with the port mirror enable). Reject the entry.
+    if (entry.truncate_size > 0 && entry.sample_rate > 0)
+    {
+        SWSS_LOG_ERROR("truncate_size and sample_rate are mutually exclusive, "
+                       "rejecting session %s",
+                       key.c_str());
+        releasePolicerRef();
+        return task_process_status::task_invalid_entry;
     }
 
     // Sampled mirroring requires an explicit direction
@@ -569,14 +615,6 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
                            "rejecting session %s", key.c_str());
             return task_process_status::task_invalid_entry;
         }
-    }
-
-    // Platform capability: reject early if samplepacket truncation is not supported
-    if (entry.truncate_size > 0 && !m_switchOrch->isSamplepacketTruncationSupported())
-    {
-        SWSS_LOG_ERROR("Samplepacket truncation not supported on this platform, "
-                       "rejecting session %s", key.c_str());
-        return task_process_status::task_invalid_entry;
     }
 
     if (!isHwResourcesAvailable())
@@ -1197,6 +1235,14 @@ bool MirrorOrch::activateSession(const string& name, MirrorEntry& session)
         attr.id = SAI_MIRROR_SESSION_ATTR_GRE_PROTOCOL_TYPE;
         attr.value.u16 = session.greType;
         attrs.push_back(attr);
+
+        // Truncation by the ASIC on the encapsulated mirrored frame.
+        if (session.truncate_size > 0)
+        {
+            attr.id = SAI_MIRROR_SESSION_ATTR_TRUNCATE_SIZE;
+            attr.value.u16 = static_cast<sai_uint16_t>(session.truncate_size);
+            attrs.push_back(attr);
+        }
     }
 
     if (!session.policer.empty())
@@ -1256,6 +1302,13 @@ bool MirrorOrch::activateSession(const string& name, MirrorEntry& session)
             session.status = false;
             return false;
         }
+    }
+    else
+    {
+        SWSS_LOG_NOTICE("Mirror session %s activated without source port binding "
+                        "(no traffic is mirrored from ports); it can only take "
+                        "effect when referenced by other features such as ACL mirroring",
+                        name.c_str());
     }
 
     setSessionState(name, session);
@@ -1466,17 +1519,7 @@ bool MirrorOrch::createSamplePacket(const string& name, MirrorEntry& session)
     attrs[attr_count].value.s32 = SAI_SAMPLEPACKET_TYPE_MIRROR_SESSION;
     attr_count++;
 
-    // Truncation capability already verified in createEntry
-    if (session.truncate_size > 0)
-    {
-        attrs[attr_count].id = SAI_SAMPLEPACKET_ATTR_TRUNCATE_ENABLE;
-        attrs[attr_count].value.booldata = true;
-        attr_count++;
-
-        attrs[attr_count].id = SAI_SAMPLEPACKET_ATTR_TRUNCATE_SIZE;
-        attrs[attr_count].value.u32 = session.truncate_size;
-        attr_count++;
-    }
+    // No truncation attributes here; truncation is on the mirror session.
 
     sai_status_t status = sai_samplepacket_api->create_samplepacket(
         &session.samplepacketId, gSwitchId, attr_count, attrs);
@@ -1494,8 +1537,8 @@ bool MirrorOrch::createSamplePacket(const string& name, MirrorEntry& session)
     }
     else
     {
-        SWSS_LOG_NOTICE("Created samplepacket for session %s, rate %u, truncate %u",
-                        name.c_str(), session.sample_rate, session.truncate_size);
+        SWSS_LOG_NOTICE("Created samplepacket for session %s, rate %u",
+                        name.c_str(), session.sample_rate);
     }
 
     return (status == SAI_STATUS_SUCCESS);

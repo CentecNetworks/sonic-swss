@@ -140,23 +140,34 @@ class TestSampledMirror(object):
         self._teardown_mirror_session(dvs, session)
         dvs.asic_db.wait_for_n_keys("ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET", 0)
 
-    def test_SampledMirrorWithTruncation(self, dvs, testlog):
+    def test_TruncateOnlyMirrorSession(self, dvs, testlog):
         """
-        Test sampled ERSPAN mirror session with truncation.
-        Verify truncation attributes are set on SAMPLEPACKET object.
+        Test truncate-only ERSPAN session. Truncation is applied via
+        SAI_MIRROR_SESSION_ATTR_TRUNCATE_SIZE on the MIRROR_SESSION object
+        itself; no SAMPLEPACKET is created and the source port carries a
+        normal (full) mirror binding, not a sampled one.
         """
-        session = "SAMPLED_TRUNCATE_SESSION"
+        session = "TRUNCATE_ONLY_SESSION"
         self._setup_mirror_session(dvs, session, "Ethernet12",
-                                          sample_rate="50000", truncate_size="128")
+                                   truncate_size="128")
 
-        # Verify SAMPLEPACKET with truncation
-        samplepacket_keys = dvs.asic_db.wait_for_n_keys("ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET", 1)
-        samplepacket_entry = dvs.asic_db.wait_for_entry("ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET", samplepacket_keys[0])
+        # No SAMPLEPACKET object is created for a truncate-only session
+        dvs.asic_db.wait_for_n_keys("ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET", 0)
 
-        assert samplepacket_entry["SAI_SAMPLEPACKET_ATTR_SAMPLE_RATE"] == "50000"
-        assert samplepacket_entry["SAI_SAMPLEPACKET_ATTR_TYPE"] == "SAI_SAMPLEPACKET_TYPE_MIRROR_SESSION"
-        assert samplepacket_entry["SAI_SAMPLEPACKET_ATTR_TRUNCATE_ENABLE"] == "true"
-        assert samplepacket_entry["SAI_SAMPLEPACKET_ATTR_TRUNCATE_SIZE"] == "128"
+        # The MIRROR_SESSION object carries the truncation attribute
+        mirror_keys = dvs.asic_db.wait_for_n_keys(
+            "ASIC_STATE:SAI_OBJECT_TYPE_MIRROR_SESSION", 1)
+        mirror_entry = dvs.asic_db.wait_for_entry(
+            "ASIC_STATE:SAI_OBJECT_TYPE_MIRROR_SESSION", mirror_keys[0])
+        assert mirror_entry["SAI_MIRROR_SESSION_ATTR_TRUNCATE_SIZE"] == "128"
+
+        # Source port has a normal ingress mirror binding, no samplepacket
+        fvs = dict(dvs.counters_db.get_entry("COUNTERS_PORT_NAME_MAP", ""))
+        port_oid = fvs.get("Ethernet12")
+        port_entry = dvs.asic_db.wait_for_entry("ASIC_STATE:SAI_OBJECT_TYPE_PORT", port_oid)
+        assert "SAI_PORT_ATTR_INGRESS_MIRROR_SESSION" in port_entry
+        if "SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE" in port_entry:
+            assert port_entry["SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE"] == "oid:0x0"
 
         self._teardown_mirror_session(dvs, session)
 
@@ -192,16 +203,17 @@ class TestSampledMirror(object):
 
     def test_SampledMirrorStateDB(self, dvs, testlog):
         """
-        Test that sample_rate and truncate_size are written to STATE_DB.
+        Test that sample_rate is written to STATE_DB for a sampled session
+        (truncate_size and sample_rate are mutually exclusive).
         """
         session = "SAMPLED_STATE_SESSION"
         self._setup_mirror_session(dvs, session, "Ethernet12",
-                                          sample_rate="50000", truncate_size="128")
+                                   sample_rate="50000")
 
-        # Verify STATE_DB has sample_rate and truncate_size
+        # Verify STATE_DB has sample_rate and no truncate_size
         state_entry = dvs.state_db.wait_for_entry("MIRROR_SESSION_TABLE", session)
         assert state_entry.get("sample_rate") == "50000"
-        assert state_entry.get("truncate_size") == "128"
+        assert state_entry.get("truncate_size") is None
 
         self._teardown_mirror_session(dvs, session)
 
@@ -245,25 +257,24 @@ class TestSampledMirror(object):
         self._teardown_mirror_session(dvs, session)
         dvs.asic_db.wait_for_n_keys("ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET", 0)
 
-    def test_SampledMirrorTruncateWithoutRateDefaultsToRate1(self, dvs, testlog):
+    def test_TruncateOnlySessionStateDBAndNoSampling(self, dvs, testlog):
         """
-        Test that truncate_size without an explicit sample_rate defaults the
-        sample rate to 1 (sample every packet) so a SAMPLEPACKET object is
-        still created to carry the truncation.
+        Test that a truncate-only session (no sample_rate) is accepted, recorded
+        in STATE_DB without any implicit sample_rate, and creates no SAMPLEPACKET.
         """
-        session = "SAMPLED_TRUNC_NO_RATE_SESSION"
+        session = "TRUNC_NO_RATE_SESSION"
         self._setup_mirror_session(dvs, session, "Ethernet12",
-                                          truncate_size="128")
+                                   truncate_size="128")
 
-        # SAMPLEPACKET is created with sample_rate defaulted to 1 and truncation applied
-        samplepacket_keys = dvs.asic_db.wait_for_n_keys("ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET", 1)
-        samplepacket_entry = dvs.asic_db.wait_for_entry("ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET", samplepacket_keys[0])
-        assert samplepacket_entry["SAI_SAMPLEPACKET_ATTR_SAMPLE_RATE"] == "1"
-        assert samplepacket_entry["SAI_SAMPLEPACKET_ATTR_TRUNCATE_ENABLE"] == "true"
-        assert samplepacket_entry["SAI_SAMPLEPACKET_ATTR_TRUNCATE_SIZE"] == "128"
+        # STATE_DB records truncate_size, no implicit sample_rate
+        state_entry = dvs.state_db.wait_for_entry("MIRROR_SESSION_TABLE", session)
+        assert state_entry.get("truncate_size") == "128"
+        assert state_entry.get("sample_rate") is None
+
+        # No SAMPLEPACKET object is created
+        dvs.asic_db.wait_for_n_keys("ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET", 0)
 
         self._teardown_mirror_session(dvs, session)
-        dvs.asic_db.wait_for_n_keys("ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET", 0)
 
     def test_SampledMirrorPortCleanup(self, dvs, testlog):
         """
@@ -349,7 +360,9 @@ class TestSampledMirror(object):
 
     def test_SampledMirrorDeleteRecreate(self, dvs, testlog):
         """
-        Verify recreating a session under the same key applies the new sample_rate and truncation.
+        Verify recreating a session under the same key applies the new
+        configuration, and that switching between sampling and truncation
+        (mutually exclusive) works through delete/recreate.
         """
         session = "SAMPLED_RECREATE_SESSION"
         dvs.setup_db()
@@ -370,23 +383,25 @@ class TestSampledMirror(object):
         dvs.state_db.wait_for_deleted_entry("MIRROR_SESSION_TABLE", session)
         dvs.asic_db.wait_for_n_keys("ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET", 0)
 
-        # Recreate under the same key with a new rate + truncation
+        # Recreate under the same key as a truncate-only session
         self.dvs_mirror.create_erspan_session_sampled(
             session, "1.1.1.1", "2.2.2.2", "0x8949", "8", "64", "0",
             src_ports="Ethernet12", direction="RX",
-            sample_rate="100000", truncate_size="128")
+            truncate_size="128")
         dvs.state_db.wait_for_field_match("MIRROR_SESSION_TABLE", session, {"status": "active"})
 
-        new_keys = dvs.asic_db.wait_for_n_keys("ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET", 1)
-        new_entry = dvs.asic_db.wait_for_entry("ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET", new_keys[0])
-        assert new_entry["SAI_SAMPLEPACKET_ATTR_SAMPLE_RATE"] == "100000"
-        assert new_entry["SAI_SAMPLEPACKET_ATTR_TRUNCATE_ENABLE"] == "true"
-        assert new_entry["SAI_SAMPLEPACKET_ATTR_TRUNCATE_SIZE"] == "128"
+        # No SAMPLEPACKET; truncation is on the MIRROR_SESSION object
+        dvs.asic_db.wait_for_n_keys("ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET", 0)
+        mirror_keys = dvs.asic_db.wait_for_n_keys(
+            "ASIC_STATE:SAI_OBJECT_TYPE_MIRROR_SESSION", 1)
+        mirror_entry = dvs.asic_db.wait_for_entry(
+            "ASIC_STATE:SAI_OBJECT_TYPE_MIRROR_SESSION", mirror_keys[0])
+        assert mirror_entry["SAI_MIRROR_SESSION_ATTR_TRUNCATE_SIZE"] == "128"
 
         # STATE_DB reflects the recreated values
         state_entry = dvs.state_db.wait_for_entry("MIRROR_SESSION_TABLE", session)
-        assert state_entry.get("sample_rate") == "100000"
         assert state_entry.get("truncate_size") == "128"
+        assert state_entry.get("sample_rate") is None
 
         self._teardown_mirror_session(dvs, session)
         dvs.asic_db.wait_for_n_keys("ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET", 0)
@@ -544,7 +559,7 @@ class TestSampledMirror(object):
         self.dvs_mirror.create_erspan_session_sampled(
             session, "1.1.1.1", "2.2.2.2", "0x8949", "8", "64", "0",
             src_ports="Ethernet12", direction="RX",
-            sample_rate="50000", truncate_size="128")
+            sample_rate="50000")
 
         # Without a route to the ERSPAN dst the session stays inactive
         dvs.state_db.wait_for_field_match("MIRROR_SESSION_TABLE", session, {"status": "inactive"})

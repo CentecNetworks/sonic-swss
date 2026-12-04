@@ -90,36 +90,6 @@ namespace mirrororch_test
         ASSERT_EQ(gMirrorOrch->m_syncdMirrors.count("test_reject_sampled"), (size_t)0);
     }
 
-    TEST_F(MirrorOrchTest, CreateEntryRejectsTruncationWhenUnsupported)
-    {
-        // Verify createEntry rejects truncate_size > 0 when platform does not
-        // advertise SAMPLEPACKET_TRUNCATION capability.
-        ASSERT_NE(gSwitchOrch, nullptr);
-        ASSERT_NE(gMirrorOrch, nullptr);
-
-        gSwitchOrch->m_portIngressMirrorSupported = true;
-        gSwitchOrch->m_portIngressSampleMirrorSupported = true;
-        gSwitchOrch->m_samplepacketTruncationSupported = false;
-
-        std::vector<swss::FieldValueTuple> data;
-        data.emplace_back("type", "ERSPAN");
-        data.emplace_back("src_ip", "10.0.0.1");
-        data.emplace_back("dst_ip", "10.0.0.2");
-        data.emplace_back("gre_type", "0x88be");
-        data.emplace_back("dscp", "0");
-        data.emplace_back("ttl", "64");
-        data.emplace_back("queue", "0");
-        data.emplace_back("src_port", "Ethernet0");
-        data.emplace_back("direction", "RX");
-        data.emplace_back("sample_rate", "50000");
-        data.emplace_back("truncate_size", "128");
-
-        auto status = gMirrorOrch->createEntry("test_reject_trunc", data);
-        ASSERT_EQ(status, task_process_status::task_invalid_entry);
-
-        ASSERT_EQ(gMirrorOrch->m_syncdMirrors.count("test_reject_trunc"), (size_t)0);
-    }
-
     TEST_F(MirrorOrchTest, RemoveSamplePacketHandlesNullOid)
     {
         // Verify removeSamplePacket handles NULL samplepacketId gracefully
@@ -142,17 +112,14 @@ namespace mirrororch_test
         ASSERT_EQ(entry.samplepacketId, SAI_NULL_OBJECT_ID);
     }
 
-    TEST_F(MirrorOrchTest, CreateEntryTruncateWithoutSampleRateDefaultsRateToOne)
+    TEST_F(MirrorOrchTest, CreateEntryTruncateOnlyDoesNotImplySampling)
     {
-        // Truncation implies sampled mirroring. When truncate_size is configured
-        // without an explicit sample_rate, createEntry must default the rate to 1
-        // (sample every packet).
+        // Truncate-only session: no implicit sample_rate defaulting.
         ASSERT_NE(gSwitchOrch, nullptr);
         ASSERT_NE(gMirrorOrch, nullptr);
 
         gSwitchOrch->m_portIngressSampleMirrorSupported = true;
         gSwitchOrch->m_portEgressSampleMirrorSupported = false;
-        gSwitchOrch->m_samplepacketTruncationSupported = true;
 
         vector<FieldValueTuple> data;
         data.emplace_back("type", "ERSPAN");
@@ -165,29 +132,53 @@ namespace mirrororch_test
         data.emplace_back("direction", "RX");
         data.emplace_back("truncate_size", "128");
 
-        auto status = gMirrorOrch->createEntry("truncate_default_session", data);
+        auto status = gMirrorOrch->createEntry("truncate_only_session", data);
         ASSERT_EQ(status, task_process_status::task_success);
 
-        ASSERT_TRUE(gMirrorOrch->sessionExists("truncate_default_session"));
-        auto& session = gMirrorOrch->m_syncdMirrors.find("truncate_default_session")->second;
-        ASSERT_EQ(session.sample_rate, (uint32_t)1);
+        ASSERT_TRUE(gMirrorOrch->sessionExists("truncate_only_session"));
+        auto& session = gMirrorOrch->m_syncdMirrors.find("truncate_only_session")->second;
+        ASSERT_EQ(session.sample_rate, (uint32_t)0);
         ASSERT_EQ(session.truncate_size, (uint32_t)128);
 
         // Cleanup
-        gMirrorOrch->m_syncdMirrors.erase("truncate_default_session");
+        gMirrorOrch->m_syncdMirrors.erase("truncate_only_session");
     }
 
-    TEST_F(MirrorOrchTest, CreateEntryRejectsTruncateWithoutDirection)
+    TEST_F(MirrorOrchTest, CreateEntryRejectsSampleRateWithTruncateSize)
     {
-        // After defaulting the sample rate to 1, the session is sampled and must
-        // still carry an explicit direction. Truncation configured without a
-        // direction is therefore rejected.
+        // truncate_size and sample_rate are mutually exclusive: the entry is
+        // rejected and dropped, no session or STATE_DB entry is created.
+        ASSERT_NE(gMirrorOrch, nullptr);
+
+        vector<FieldValueTuple> data;
+        data.emplace_back("type", "ERSPAN");
+        data.emplace_back("src_ip", "10.0.0.1");
+        data.emplace_back("dst_ip", "10.0.0.2");
+        data.emplace_back("dscp", "8");
+        data.emplace_back("ttl", "64");
+        data.emplace_back("direction", "RX");
+        data.emplace_back("sample_rate", "50000");
+        data.emplace_back("truncate_size", "128");
+
+        auto status = gMirrorOrch->createEntry("truncate_and_sample_session", data);
+        ASSERT_EQ(status, task_process_status::task_invalid_entry);
+
+        // The session is not registered and nothing is written to STATE_DB
+        ASSERT_FALSE(gMirrorOrch->sessionExists("truncate_and_sample_session"));
+        swss::Table stateTable(m_state_db.get(), STATE_MIRROR_SESSION_TABLE_NAME);
+        string state;
+        ASSERT_FALSE(stateTable.hget("truncate_and_sample_session", "status", state));
+    }
+
+    TEST_F(MirrorOrchTest, CreateEntryTruncateWithoutDirectionSucceeds)
+    {
+        // Truncation no longer implies sampled mirroring, so a truncate-only
+        // session does not require an explicit direction.
         ASSERT_NE(gSwitchOrch, nullptr);
         ASSERT_NE(gMirrorOrch, nullptr);
 
         gSwitchOrch->m_portIngressSampleMirrorSupported = true;
         gSwitchOrch->m_portEgressSampleMirrorSupported = true;
-        gSwitchOrch->m_samplepacketTruncationSupported = true;
 
         vector<FieldValueTuple> data;
         data.emplace_back("type", "ERSPAN");
@@ -198,35 +189,13 @@ namespace mirrororch_test
         data.emplace_back("truncate_size", "128");
 
         auto status = gMirrorOrch->createEntry("truncate_nodir_session", data);
-        ASSERT_EQ(status, task_process_status::task_invalid_entry);
-        ASSERT_FALSE(gMirrorOrch->sessionExists("truncate_nodir_session"));
-    }
+        ASSERT_EQ(status, task_process_status::task_success);
+        ASSERT_TRUE(gMirrorOrch->sessionExists("truncate_nodir_session"));
+        ASSERT_EQ(gMirrorOrch->m_syncdMirrors.find("truncate_nodir_session")->second.truncate_size,
+                  (uint32_t)128);
 
-    TEST_F(MirrorOrchTest, CreateEntryRejectsTruncateDefaultedWhenTruncationUnsupported)
-    {
-        // Defaulting the sample rate to 1 must not bypass the truncation
-        // capability gate: a truncate-only session with a valid direction and
-        // sample-mirror capability is still rejected when the platform does not
-        // advertise SAMPLEPACKET_TRUNCATION support.
-        ASSERT_NE(gSwitchOrch, nullptr);
-        ASSERT_NE(gMirrorOrch, nullptr);
-
-        gSwitchOrch->m_portIngressSampleMirrorSupported = true;
-        gSwitchOrch->m_portEgressSampleMirrorSupported = false;
-        gSwitchOrch->m_samplepacketTruncationSupported = false;
-
-        vector<FieldValueTuple> data;
-        data.emplace_back("type", "ERSPAN");
-        data.emplace_back("src_ip", "10.0.0.1");
-        data.emplace_back("dst_ip", "10.0.0.2");
-        data.emplace_back("dscp", "8");
-        data.emplace_back("ttl", "64");
-        data.emplace_back("direction", "RX");
-        data.emplace_back("truncate_size", "128");
-
-        auto status = gMirrorOrch->createEntry("truncate_nocap_session", data);
-        ASSERT_EQ(status, task_process_status::task_invalid_entry);
-        ASSERT_FALSE(gMirrorOrch->sessionExists("truncate_nocap_session"));
+        // Cleanup
+        gMirrorOrch->m_syncdMirrors.erase("truncate_nodir_session");
     }
 
     TEST_F(MirrorOrchTest, CreateEntryRejectsNonNumericSampleRate)
@@ -269,16 +238,73 @@ namespace mirrororch_test
         ASSERT_FALSE(gMirrorOrch->sessionExists("bad_truncate_session"));
     }
 
+    TEST_F(MirrorOrchTest, CreateEntryRejectsOutOfRangeTruncateSize)
+    {
+        // truncate_size is programmed into a sai_uint16_t attribute; values
+        // beyond the uint16 range (or the 64..9216 YANG range) must be rejected
+        // even when written directly to ConfigDB bypassing YANG.
+        ASSERT_NE(gMirrorOrch, nullptr);
+
+        vector<FieldValueTuple> data;
+        data.emplace_back("type", "ERSPAN");
+        data.emplace_back("src_ip", "10.0.0.1");
+        data.emplace_back("dst_ip", "10.0.0.2");
+        data.emplace_back("dscp", "8");
+        data.emplace_back("ttl", "64");
+        data.emplace_back("direction", "RX");
+        data.emplace_back("truncate_size", "70000");
+
+        auto status = gMirrorOrch->createEntry("range_truncate_session", data);
+        ASSERT_EQ(status, task_process_status::task_invalid_entry);
+        ASSERT_FALSE(gMirrorOrch->sessionExists("range_truncate_session"));
+    }
+
+    TEST_F(MirrorOrchTest, CreateEntryTruncateSizeRangeBranch)
+    {
+        // Values within uint16 but outside 64..9216 hit the explicit range
+        // branch (not the to_uint exception path); 9216 is the legal maximum.
+        ASSERT_NE(gMirrorOrch, nullptr);
+
+        auto makeData = [](const string& truncate_size) {
+            vector<FieldValueTuple> data;
+            data.emplace_back("type", "ERSPAN");
+            data.emplace_back("src_ip", "10.0.0.1");
+            data.emplace_back("dst_ip", "10.0.0.2");
+            data.emplace_back("dscp", "8");
+            data.emplace_back("ttl", "64");
+            data.emplace_back("direction", "RX");
+            data.emplace_back("truncate_size", truncate_size);
+            return data;
+        };
+
+        auto status = gMirrorOrch->createEntry("below_min_session", makeData("63"));
+        ASSERT_EQ(status, task_process_status::task_invalid_entry);
+        ASSERT_FALSE(gMirrorOrch->sessionExists("below_min_session"));
+
+        status = gMirrorOrch->createEntry("above_max_session", makeData("9217"));
+        ASSERT_EQ(status, task_process_status::task_invalid_entry);
+        ASSERT_FALSE(gMirrorOrch->sessionExists("above_max_session"));
+
+        status = gMirrorOrch->createEntry("at_max_session", makeData("9216"));
+        ASSERT_EQ(status, task_process_status::task_success);
+        ASSERT_TRUE(gMirrorOrch->sessionExists("at_max_session"));
+        ASSERT_EQ(gMirrorOrch->m_syncdMirrors.find("at_max_session")->second.truncate_size,
+                  (uint32_t)9216);
+
+        // Cleanup
+        gMirrorOrch->m_syncdMirrors.erase("at_max_session");
+    }
+
     TEST_F(MirrorOrchTest, CreateEntryWithSampleRate)
     {
-        // Verify createEntry correctly parses sample_rate and truncate_size.
-        // RX needs only the ingress sample-mirror capability.
+        // Verify createEntry correctly parses sample_rate. Sampling-only
+        // sessions do not carry truncation (mutually exclusive with
+        // truncate_size). RX needs only the ingress sample-mirror capability.
         ASSERT_NE(gSwitchOrch, nullptr);
         ASSERT_NE(gMirrorOrch, nullptr);
 
         gSwitchOrch->m_portIngressSampleMirrorSupported = true;
         gSwitchOrch->m_portEgressSampleMirrorSupported = false;
-        gSwitchOrch->m_samplepacketTruncationSupported = true;
 
         vector<FieldValueTuple> data;
         data.emplace_back("type", "ERSPAN");
@@ -290,7 +316,6 @@ namespace mirrororch_test
         data.emplace_back("queue", "0");
         data.emplace_back("direction", "RX");
         data.emplace_back("sample_rate", "50000");
-        data.emplace_back("truncate_size", "128");
 
         auto status = gMirrorOrch->createEntry("sampled_session", data);
         ASSERT_EQ(status, task_process_status::task_success);
@@ -299,7 +324,7 @@ namespace mirrororch_test
         ASSERT_TRUE(gMirrorOrch->sessionExists("sampled_session"));
         auto& session = gMirrorOrch->m_syncdMirrors.find("sampled_session")->second;
         ASSERT_EQ(session.sample_rate, (uint32_t)50000);
-        ASSERT_EQ(session.truncate_size, (uint32_t)128);
+        ASSERT_EQ(session.truncate_size, (uint32_t)0);
         ASSERT_EQ(session.type, "ERSPAN");
 
         // Cleanup
@@ -501,23 +526,21 @@ namespace mirrororch_test
         ASSERT_FALSE(ret);
     }
 
-    TEST_F(MirrorOrchTest, CreateSamplePacketWithTruncation)
+    TEST_F(MirrorOrchTest, CreateSamplePacketCarriesNoTruncation)
     {
-        // Verify createSamplePacket sets truncation attributes when supported
+        // createSamplePacket must never set truncation attributes.
         ASSERT_NE(gSwitchOrch, nullptr);
         ASSERT_NE(gMirrorOrch, nullptr);
 
         gSwitchOrch->m_portIngressSampleMirrorSupported = true;
-        gSwitchOrch->m_samplepacketTruncationSupported = true;
 
         MirrorEntry entry("");
         entry.sample_rate = 50000;
-        entry.truncate_size = 128;
+        entry.truncate_size = 0;
 
-        gMirrorOrch->createSamplePacket("truncate_session", entry);
-        // SAI mock may succeed or fail, but truncation path should be entered
-        // truncate_size should remain 128 (not cleared) since truncation is supported
-        ASSERT_EQ(entry.truncate_size, (uint32_t)128);
+        ASSERT_TRUE(gMirrorOrch->createSamplePacket("sample_only_session", entry));
+        ASSERT_NE(entry.samplepacketId, SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(entry.truncate_size, (uint32_t)0);
     }
 
     class MirrorOrchPortTest : public MirrorOrchTest
@@ -537,6 +560,35 @@ namespace mirrororch_test
             static_cast<Orch *>(gPortsOrch)->doTask();
         }
     };
+
+    TEST_F(MirrorOrchPortTest, CreateEntryDefaultsDirectionWithSrcPort)
+    {
+        // With source ports configured but no explicit direction, createEntry
+        // must default the direction to BOTH (CLI parity); otherwise the
+        // session would activate without any port binding and mirror nothing.
+        ASSERT_NE(gMirrorOrch, nullptr);
+
+        vector<FieldValueTuple> data;
+        data.emplace_back("type", "ERSPAN");
+        data.emplace_back("src_ip", "10.0.0.1");
+        data.emplace_back("dst_ip", "10.0.0.2");
+        data.emplace_back("dscp", "8");
+        data.emplace_back("ttl", "64");
+        data.emplace_back("src_port", "Ethernet0");
+        data.emplace_back("truncate_size", "128");
+
+        auto status = gMirrorOrch->createEntry("truncate_default_dir_session", data);
+        ASSERT_EQ(status, task_process_status::task_success);
+        ASSERT_TRUE(gMirrorOrch->sessionExists("truncate_default_dir_session"));
+
+        auto& session = gMirrorOrch->m_syncdMirrors.find("truncate_default_dir_session")->second;
+        ASSERT_EQ(session.direction, "BOTH");
+        ASSERT_EQ(session.truncate_size, (uint32_t)128);
+        ASSERT_EQ(session.sample_rate, (uint32_t)0);
+
+        // Cleanup
+        gMirrorOrch->m_syncdMirrors.erase("truncate_default_dir_session");
+    }
 
     TEST_F(MirrorOrchTest, SetSessionStateHdelsClearedSampleRate)
     {
