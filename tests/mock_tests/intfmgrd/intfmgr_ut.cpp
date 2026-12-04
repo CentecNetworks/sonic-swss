@@ -430,4 +430,44 @@ namespace intfmgr_ut
         EXPECT_FALSE(commandWasIssued("bridge fdb"));
     }
 
+    /* A sub interface row can exist in CONFIG_DB without a kernel netdev, for
+     * example when it was created without an encap VLAN.  Deleting it must be
+     * idempotent instead of throwing (which would block the queue forever). */
+    TEST_F(IntfMgrTest, testRemoveNonExistentSubIntfSkipsKernelDelete)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        mockCallArgs.clear();
+        EXPECT_NO_THROW(intfmgr.removeHostSubIntf("Po0001.2002"));
+        EXPECT_FALSE(commandWasIssued("link del \"Po0001.2002\""));
+    }
+
+    /* After an intfmgrd restart the netdev may already be present.  Creating
+     * the sub interface again must not fail the VLAN_SUB_INTERFACE queue.
+     * "lo" is used because it always exists in the test namespace. */
+    TEST_F(IntfMgrTest, testAddExistingNetdevSkipsKernelCreate)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        mockCallArgs.clear();
+        EXPECT_NO_THROW(intfmgr.addHostSubIntf("Ethernet0", "lo", "10"));
+        EXPECT_FALSE(commandWasIssued("link add"));
+    }
+
+    /* DEL of a valid short name that has no netdev must still clean up the
+     * internal list and STATE_DB so that later tasks are processed. */
+    TEST_F(IntfMgrTest, testDeleteNeverCreatedSubIntfCleansState)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        intfmgr.m_statePortTable.set("Ethernet0", {{"state", "ok"}});
+        intfmgr.m_stateIntfTable.set("Po0001.2002", {{"vrf", ""}});
+        intfmgr.m_subIntfList["Po0001.2002"].vlanId = "2002";
+
+        mockCallArgs.clear();
+        EXPECT_TRUE(intfmgr.doIntfGeneralTask({"Po0001.2002"}, {}, DEL_COMMAND));
+        EXPECT_EQ(intfmgr.m_subIntfList.count("Po0001.2002"), 0u);
+        EXPECT_FALSE(commandWasIssued("link del \"Po0001.2002\""));
+
+        std::vector<swss::FieldValueTuple> values;
+        EXPECT_FALSE(intfmgr.m_stateIntfTable.get("Po0001.2002", values));
+    }
+
 }

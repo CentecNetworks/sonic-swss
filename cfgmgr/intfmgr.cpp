@@ -1,4 +1,5 @@
 #include <string.h>
+#include <net/if.h>
 #include "logger.h"
 #include "dbconnector.h"
 #include "producerstatetable.h"
@@ -422,6 +423,14 @@ void IntfMgr::addHostSubIntf(const string&intf, const string &subIntf, const str
     stringstream cmd;
     string res;
 
+    /* The netdev may already exist after an intfmgrd restart. Treat it as
+     * success instead of failing the whole VLAN_SUB_INTERFACE queue. */
+    if (if_nametoindex(subIntf.c_str()) != 0)
+    {
+        SWSS_LOG_NOTICE("Sub interface %s already exists in kernel, skipping creation", subIntf.c_str());
+        return;
+    }
+
     cmd << IP_CMD " link add link " << shellquote(intf) << " name " << shellquote(subIntf) << " type vlan id " << shellquote(vlan);
     EXEC_WITH_ERROR_THROW(cmd.str(), res);
 }
@@ -623,6 +632,16 @@ void IntfMgr::removeHostSubIntf(const string &subIntf)
 {
     stringstream cmd;
     string res;
+
+    /* A sub interface row may exist in CONFIG_DB without ever being created
+     * in the kernel (for example when the encap VLAN was missing).  Removing
+     * it must not throw, otherwise Consumer::drain() keeps retrying the same
+     * VLAN_SUB_INTERFACE DEL entry forever. */
+    if (if_nametoindex(subIntf.c_str()) == 0)
+    {
+        SWSS_LOG_WARN("Sub interface %s does not exist in kernel, skipping deletion", subIntf.c_str());
+        return;
+    }
 
     cmd << IP_CMD " link del " << shellquote(subIntf);
     EXEC_WITH_ERROR_THROW(cmd.str(), res);
@@ -1207,7 +1226,16 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
 
         if (!parentAlias.empty())
         {
-            removeHostSubIntf(alias);
+            try
+            {
+                removeHostSubIntf(alias);
+            }
+            catch (const std::runtime_error &e)
+            {
+                SWSS_LOG_WARN("Sub interface %s deletion failed, cleaning up state anyway: %s",
+                              alias.c_str(), e.what());
+            }
+
             m_subIntfList.erase(alias);
 
             removeSubIntfState(alias);
