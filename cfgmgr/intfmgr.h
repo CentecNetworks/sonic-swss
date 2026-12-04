@@ -9,6 +9,9 @@
 #include <string>
 #include <set>
 
+/* DEVICE_METADATA field controlling gratuitous ARP sending, "enabled" (default) or "disabled" */
+#define GARP_SEND_CFG_FIELD "grat_arp_send"
+
 struct SubIntfInfo
 {
     std::string vlanId;
@@ -30,7 +33,7 @@ public:
 
 private:
     ProducerStateTable m_appIntfTableProducer, m_appSagTableProducer;
-    Table m_cfgIntfTable, m_cfgVlanIntfTable, m_cfgLagIntfTable, m_cfgLoopbackIntfTable, m_cfgSagTable;
+    Table m_cfgIntfTable, m_cfgVlanIntfTable, m_cfgLagIntfTable, m_cfgLoopbackIntfTable, m_cfgSagTable, m_cfgVlanMemberTable;
     Table m_statePortTable, m_stateLagTable, m_stateVlanTable, m_stateVrfTable, m_stateIntfTable, m_appLagTable;
 
     Table m_neighTable;
@@ -41,7 +44,9 @@ private:
     std::set<std::string> m_pendingReplayIntfList;
     std::set<std::string> m_ipv6LinkLocalModeList;
     std::map<std::string, std::set<std::string>> m_intfLLAddresses;
+    std::map<std::string, std::set<std::string>> m_intfV4Addresses;
     std::string mySwitchType;
+    bool m_garpEnabled = true;
 
     void setIntfIp(const std::string &alias, const std::string &opCmd, const IpPrefix &ipPrefix);
     void setIntfVrf(const std::string &alias, const std::string &vrfName);
@@ -55,6 +60,12 @@ private:
     void doSagTask(const std::vector<std::string>& keys, const std::vector<FieldValueTuple>& data, const std::string& op);
     void doTask(Consumer &consumer);
     void doPortTableTask(const std::string& key, std::vector<FieldValueTuple> data, std::string op);
+    void doVlanMemberTask(const std::string& key, std::string op);
+
+    void sendGratuitousArp(const std::string &alias, const IpAddress &ip);
+    void sendIntfGratuitousArps(const std::string &alias);
+    bool isIntfLinkUp(const std::string &alias);
+    void onIntfLinkUp(const std::string &alias);
 
     bool isIntfStateOk(const std::string &alias);
     bool isIntfCreated(const std::string &alias);

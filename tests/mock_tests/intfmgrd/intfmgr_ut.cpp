@@ -101,6 +101,240 @@ namespace intfmgr_ut
         return false;
     }
 
+    static size_t commandCount(const std::string &needle)
+    {
+        size_t count = 0;
+
+        for (const auto &cmd : mockCallArgs)
+        {
+            if (cmd.find(needle) != std::string::npos)
+            {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /* Ports and LAGs publish their link state, sub-interfaces follow their parent, VLANs have none */
+    static void setIntfReady(swss::IntfMgr &intfmgr, const std::string &alias, bool link_up = true)
+    {
+        std::vector<swss::FieldValueTuple> state = {{"state", "ok"}};
+
+        if (!alias.compare(0, strlen("Vlan"), "Vlan"))
+        {
+            intfmgr.m_stateVlanTable.set(alias, state);
+        }
+        else
+        {
+            bool lag = !alias.compare(0, strlen("PortChannel"), "PortChannel") || !alias.compare(0, strlen("Po"), "Po");
+
+            if (alias.find('.') == std::string::npos)
+            {
+                state.push_back(swss::FieldValueTuple(lag ? "oper_status" : "netdev_oper_status", link_up ? "up" : "down"));
+            }
+
+            if (lag)
+            {
+                intfmgr.m_stateLagTable.set(alias, state);
+            }
+            else
+            {
+                intfmgr.m_statePortTable.set(alias, state);
+            }
+        }
+        intfmgr.m_stateIntfTable.set(alias, {{"vrf", ""}});
+    }
+
+    TEST_F(IntfMgrTest, testGarpOnIpv4AddressAdd)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        setIntfReady(intfmgr, "Ethernet0");
+
+        /* Every address of the interface is advertised with itself as the sender */
+        intfmgr.doIntfAddrTask({"Ethernet0", "10.0.0.0/31"}, {}, SET_COMMAND);
+        intfmgr.doIntfAddrTask({"Ethernet0", "10.0.0.1/31"}, {}, SET_COMMAND);
+
+        ASSERT_EQ(commandCount("arping"), 2u);
+        ASSERT_TRUE(commandWasIssued("arping -q -w 0 -c 1 -U -i \"Ethernet0\" -S \"10.0.0.0\" \"10.0.0.0\""));
+        ASSERT_TRUE(commandWasIssued("arping -q -w 0 -c 1 -U -i \"Ethernet0\" -S \"10.0.0.1\" \"10.0.0.1\""));
+        ASSERT_EQ(intfmgr.m_intfV4Addresses["Ethernet0"].size(), 2u);
+
+        /* An address is no longer advertised once removed */
+        intfmgr.doIntfAddrTask({"Ethernet0", "10.0.0.0/31"}, {}, DEL_COMMAND);
+        ASSERT_EQ(intfmgr.m_intfV4Addresses["Ethernet0"].size(), 1u);
+        intfmgr.doIntfAddrTask({"Ethernet0", "10.0.0.1/31"}, {}, DEL_COMMAND);
+        ASSERT_TRUE(intfmgr.m_intfV4Addresses.empty());
+    }
+
+    TEST_F(IntfMgrTest, testGarpOnIpv4AddressAddWhileLinkDown)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        setIntfReady(intfmgr, "Ethernet0", false);
+        setIntfReady(intfmgr, "Ethernet4", false);
+        setIntfReady(intfmgr, "Ethernet4.10");
+
+        /* Admin up is not link up: nothing is advertised until the link comes up */
+        intfmgr.doIntfAddrTask({"Ethernet0", "10.0.0.0/31"}, {}, SET_COMMAND);
+        intfmgr.doIntfAddrTask({"Ethernet4.10", "10.0.2.0/31"}, {}, SET_COMMAND);
+        intfmgr.doPortTableTask("Ethernet0", {{"admin_status", "up"}}, "SET");
+        ASSERT_FALSE(commandWasIssued("arping"));
+        ASSERT_EQ(intfmgr.m_intfV4Addresses.size(), 2u);
+
+        intfmgr.doPortTableTask("Ethernet0", {{"netdev_oper_status", "up"}}, "SET");
+        ASSERT_TRUE(commandWasIssued("-i \"Ethernet0\" -S \"10.0.0.0\" \"10.0.0.0\""));
+        ASSERT_FALSE(commandWasIssued("-i \"Ethernet4.10\""));
+
+        /* A sub-interface follows the link state of its parent port */
+        intfmgr.doPortTableTask("Ethernet4", {{"netdev_oper_status", "up"}}, "SET");
+        ASSERT_TRUE(commandWasIssued("-i \"Ethernet4.10\" -S \"10.0.2.0\" \"10.0.2.0\""));
+    }
+
+    TEST_F(IntfMgrTest, testGarpNotSentForIpv6LoopbackOrLinkLocal)
+    {
+        Ethernet0IPv6Set = true;
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        setIntfReady(intfmgr, "Ethernet0");
+        intfmgr.m_stateIntfTable.set("Loopback0", {{"vrf", ""}});
+
+        intfmgr.doIntfAddrTask({"Ethernet0", "2001::8/64"}, {}, SET_COMMAND);
+        intfmgr.doIntfAddrTask({"Loopback0", "10.1.1.1/32"}, {}, SET_COMMAND);
+        intfmgr.doIntfAddrTask({"Ethernet0", "169.254.1.1/16"}, {}, SET_COMMAND);
+
+        ASSERT_FALSE(commandWasIssued("arping"));
+        ASSERT_TRUE(intfmgr.m_intfV4Addresses.empty());
+    }
+
+    TEST_F(IntfMgrTest, testGarpOnLinkUp)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        setIntfReady(intfmgr, "Ethernet0");
+        setIntfReady(intfmgr, "Ethernet4");
+        setIntfReady(intfmgr, "Ethernet4.10");
+
+        intfmgr.doIntfAddrTask({"Ethernet0", "10.0.0.0/31"}, {}, SET_COMMAND);
+        intfmgr.doIntfAddrTask({"Ethernet4", "10.0.1.0/31"}, {}, SET_COMMAND);
+        intfmgr.doIntfAddrTask({"Ethernet4.10", "10.0.2.0/31"}, {}, SET_COMMAND);
+        mockCallArgs.clear();
+
+        /* Link up advertises the addresses of the port and of its sub-interfaces only */
+        intfmgr.doPortTableTask("Ethernet4", {{"netdev_oper_status", "up"}}, "SET");
+        ASSERT_TRUE(commandWasIssued("-i \"Ethernet4\" -S \"10.0.1.0\" \"10.0.1.0\""));
+        ASSERT_TRUE(commandWasIssued("-i \"Ethernet4.10\" -S \"10.0.2.0\" \"10.0.2.0\""));
+        ASSERT_FALSE(commandWasIssued("-i \"Ethernet0\""));
+
+        /* Admin up alone counts as link up only if the published link state is up */
+        mockCallArgs.clear();
+        intfmgr.doPortTableTask("Ethernet4", {{"admin_status", "up"}}, "SET");
+        ASSERT_TRUE(commandWasIssued("-i \"Ethernet4\" -S \"10.0.1.0\" \"10.0.1.0\""));
+
+        mockCallArgs.clear();
+        intfmgr.m_statePortTable.set("Ethernet4", {{"netdev_oper_status", "down"}});
+        intfmgr.doPortTableTask("Ethernet4", {{"admin_status", "up"}}, "SET");
+        ASSERT_FALSE(commandWasIssued("arping"));
+
+        /* Admin up while the link is down, link down events and other updates don't */
+        mockCallArgs.clear();
+        intfmgr.doPortTableTask("Ethernet4", {{"admin_status", "up"}, {"netdev_oper_status", "down"}}, "SET");
+        intfmgr.doPortTableTask("Ethernet4", {{"netdev_oper_status", "down"}, {"admin_status", "down"}}, "SET");
+        intfmgr.doPortTableTask("Ethernet4", {{"mtu", "9100"}}, "SET");
+        intfmgr.doPortTableTask("Ethernet4", {{"oper_status", "up"}}, "DEL");
+        ASSERT_FALSE(commandWasIssued("arping"));
+    }
+
+    TEST_F(IntfMgrTest, testGarpOnLagUpCoversSubInterfaceAndVlan)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        setIntfReady(intfmgr, "PortChannel1");
+        setIntfReady(intfmgr, "Po1.10");
+        setIntfReady(intfmgr, "PortChannel2");
+        setIntfReady(intfmgr, "Vlan100");
+        setIntfReady(intfmgr, "Vlan200");
+
+        intfmgr.m_cfgVlanMemberTable.set("Vlan100|PortChannel1", {{"tagging_mode", "tagged"}});
+        intfmgr.m_cfgVlanMemberTable.set("Vlan200|Ethernet4", {{"tagging_mode", "untagged"}});
+
+        intfmgr.doIntfAddrTask({"PortChannel1", "10.0.3.0/31"}, {}, SET_COMMAND);
+        intfmgr.doIntfAddrTask({"Po1.10", "10.0.4.0/31"}, {}, SET_COMMAND);
+        intfmgr.doIntfAddrTask({"PortChannel2", "10.0.5.0/31"}, {}, SET_COMMAND);
+        intfmgr.doIntfAddrTask({"Vlan100", "10.0.6.0/24"}, {}, SET_COMMAND);
+        intfmgr.doIntfAddrTask({"Vlan200", "10.0.7.0/24"}, {}, SET_COMMAND);
+        mockCallArgs.clear();
+
+        /* The LAG itself, its host sub-interface, and the VLANs it is a member of */
+        intfmgr.doPortTableTask("PortChannel1", {{"oper_status", "up"}}, "SET");
+        ASSERT_TRUE(commandWasIssued("-i \"PortChannel1\" -S \"10.0.3.0\" \"10.0.3.0\""));
+        ASSERT_TRUE(commandWasIssued("-i \"Po1.10\" -S \"10.0.4.0\" \"10.0.4.0\""));
+        ASSERT_TRUE(commandWasIssued("-i \"Vlan100\" -S \"10.0.6.0\" \"10.0.6.0\""));
+        ASSERT_FALSE(commandWasIssued("-i \"PortChannel2\""));
+        ASSERT_FALSE(commandWasIssued("-i \"Vlan200\""));
+    }
+
+    TEST_F(IntfMgrTest, testGarpOnVlanMemberAdd)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        setIntfReady(intfmgr, "Ethernet4", false);
+        setIntfReady(intfmgr, "Ethernet8");
+        setIntfReady(intfmgr, "Vlan100");
+        setIntfReady(intfmgr, "Vlan200");
+
+        intfmgr.doIntfAddrTask({"Vlan100", "10.0.6.0/24"}, {}, SET_COMMAND);
+        intfmgr.doIntfAddrTask({"Vlan200", "10.0.7.0/24"}, {}, SET_COMMAND);
+        mockCallArgs.clear();
+
+        /* A member whose link is down doesn't get the VLAN addresses advertised */
+        intfmgr.doVlanMemberTask("Vlan100|Ethernet4", "SET");
+        ASSERT_FALSE(commandWasIssued("arping"));
+
+        /* Adding a member with its link up advertises the addresses of that VLAN, and only those */
+        intfmgr.doVlanMemberTask("Vlan100|Ethernet8", "SET");
+        ASSERT_EQ(commandCount("arping"), 1u);
+        ASSERT_TRUE(commandWasIssued("-i \"Vlan100\" -S \"10.0.6.0\" \"10.0.6.0\""));
+
+        /* Removing a member doesn't advertise anything */
+        mockCallArgs.clear();
+        intfmgr.doVlanMemberTask("Vlan100|Ethernet8", "DEL");
+        ASSERT_FALSE(commandWasIssued("arping"));
+    }
+
+    TEST_F(IntfMgrTest, testGarpNotSentWhenLinkStateUnknown)
+    {
+        /* A port that published no link state is not assumed up */
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        intfmgr.m_statePortTable.set("Ethernet0", {{"state", "ok"}});
+        intfmgr.m_stateIntfTable.set("Ethernet0", {{"vrf", ""}});
+
+        intfmgr.doIntfAddrTask({"Ethernet0", "10.0.0.0/31"}, {}, SET_COMMAND);
+
+        ASSERT_FALSE(commandWasIssued("arping"));
+        ASSERT_EQ(intfmgr.m_intfV4Addresses["Ethernet0"].size(), 1u);
+    }
+
+    TEST_F(IntfMgrTest, testGarpDisabledByDeviceMetadata)
+    {
+        swss::Table metadata(m_config_db.get(), CFG_DEVICE_METADATA_TABLE_NAME);
+        metadata.set("localhost", {{GARP_SEND_CFG_FIELD, "disabled"}});
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        setIntfReady(intfmgr, "Ethernet0");
+        ASSERT_FALSE(intfmgr.m_garpEnabled);
+
+        intfmgr.doIntfAddrTask({"Ethernet0", "10.0.0.0/31"}, {}, SET_COMMAND);
+        intfmgr.doPortTableTask("Ethernet0", {{"netdev_oper_status", "up"}}, "SET");
+        ASSERT_FALSE(commandWasIssued("arping"));
+    }
+
+    TEST_F(IntfMgrTest, testGarpKeptEnabledOnInvalidDeviceMetadataValue)
+    {
+        /* An unknown value only warns, gratuitous ARP stays enabled */
+        swss::Table metadata(m_config_db.get(), CFG_DEVICE_METADATA_TABLE_NAME);
+        metadata.set("localhost", {{GARP_SEND_CFG_FIELD, "disable"}});
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        setIntfReady(intfmgr, "Ethernet0");
+        ASSERT_TRUE(intfmgr.m_garpEnabled);
+
+        intfmgr.doIntfAddrTask({"Ethernet0", "10.0.0.0/31"}, {}, SET_COMMAND);
+        ASSERT_TRUE(commandWasIssued("arping"));
+    }
+
     TEST_F(IntfMgrTest, LinkLocalModeDisableMatchesExactInterfaceAlias)
     {
         swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);

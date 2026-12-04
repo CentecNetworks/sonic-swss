@@ -25,6 +25,7 @@ using namespace swss;
 #define MTU_INHERITANCE     "0"
 #define VRF_PREFIX          "Vrf"
 #define VRF_MGMT            "mgmt"
+#define ARPING_CMD          "arping"
 
 #define LOOPBACK_DEFAULT_MTU_STR "65536"
 #define DEFAULT_MTU_STR 9100
@@ -38,6 +39,7 @@ IntfMgr::IntfMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, c
         m_cfgLagIntfTable(cfgDb, CFG_LAG_INTF_TABLE_NAME),
         m_cfgLoopbackIntfTable(cfgDb, CFG_LOOPBACK_INTERFACE_TABLE_NAME),
         m_cfgSagTable(cfgDb, CFG_SAG_TABLE_NAME),
+        m_cfgVlanMemberTable(cfgDb, CFG_VLAN_MEMBER_TABLE_NAME),
         m_statePortTable(stateDb, STATE_PORT_TABLE_NAME),
         m_stateLagTable(stateDb, STATE_LAG_TABLE_NAME),
         m_stateVlanTable(stateDb, STATE_VLAN_TABLE_NAME),
@@ -57,6 +59,12 @@ IntfMgr::IntfMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, c
             STATE_LAG_TABLE_NAME, TableConsumable::DEFAULT_POP_BATCH_SIZE, 200);
     auto stateLagConsumer = new Consumer(subscriberStateLagTable, this, STATE_LAG_TABLE_NAME);
     Orch::addExecutor(stateLagConsumer);
+
+    /* VLAN members once vlanmgrd has added them to the VLAN */
+    auto subscriberStateVlanMemberTable = new swss::SubscriberStateTable(stateDb,
+            STATE_VLAN_MEMBER_TABLE_NAME, TableConsumable::DEFAULT_POP_BATCH_SIZE, 100);
+    auto stateVlanMemberConsumer = new Consumer(subscriberStateVlanMemberTable, this, STATE_VLAN_MEMBER_TABLE_NAME);
+    Orch::addExecutor(stateVlanMemberConsumer);
 
     if (!WarmStart::isWarmStart())
     {
@@ -78,6 +86,20 @@ IntfMgr::IntfMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, c
     if(cfgDeviceMetaDataTable.hget("localhost", "switch_type", swtype))
     {
        mySwitchType = swtype;
+    }
+
+    string grat_arp_send;
+    if (cfgDeviceMetaDataTable.hget("localhost", GARP_SEND_CFG_FIELD, grat_arp_send))
+    {
+        if (grat_arp_send == "disabled")
+        {
+            m_garpEnabled = false;
+        }
+        else if (grat_arp_send != "enabled")
+        {
+            SWSS_LOG_WARN("Invalid %s value \"%s\" in DEVICE_METADATA, expecting \"enabled\" or \"disabled\", keeping gratuitous ARP enabled",
+                          GARP_SEND_CFG_FIELD, grat_arp_send.c_str());
+        }
     }
 
     string ipv6_state;
@@ -1315,6 +1337,21 @@ bool IntfMgr::doIntfAddrTask(const vector<string>& keys,
             m_appIntfTableProducer.set(appKey, fvVector);
             m_stateIntfTable.hset(keys[0] + state_db_key_delimiter + keys[1], "state", "ok");
         }
+
+        /* Only track the addresses that can be advertised: loopback interfaces have no
+         * link and are never advertised, so their addresses don't belong here */
+        if (ip_prefix.isV4() && ip_prefix.getIp().getAddrScope() == IpAddress::AddrScope::GLOBAL_SCOPE &&
+                alias.compare(0, strlen(LOOPBACK_PREFIX), LOOPBACK_PREFIX))
+        {
+            m_intfV4Addresses[alias].insert(ip_prefix.getIp().to_string());
+
+            /* The address is already on the kernel interface at this point, but can only reach
+             * the hosts once the link is up. The link up event advertises it later otherwise. */
+            if (isIntfLinkUp(alias))
+            {
+                sendGratuitousArp(alias, ip_prefix.getIp());
+            }
+        }
     }
     else if (op == DEL_COMMAND)
     {
@@ -1329,6 +1366,19 @@ bool IntfMgr::doIntfAddrTask(const vector<string>& keys,
                 if (it->second.empty())
                 {
                     m_intfLLAddresses.erase(it);
+                }
+            }
+        }
+
+        if (ip_prefix.isV4() && ip_prefix.getIp().getAddrScope() == IpAddress::AddrScope::GLOBAL_SCOPE)
+        {
+            auto it = m_intfV4Addresses.find(alias);
+            if (it != m_intfV4Addresses.end())
+            {
+                it->second.erase(ip_prefix.getIp().to_string());
+                if (it->second.empty())
+                {
+                    m_intfV4Addresses.erase(it);
                 }
             }
         }
@@ -1407,6 +1457,10 @@ void IntfMgr::doTask(Consumer &consumer)
         {
             doPortTableTask(kfvKey(t), kfvFieldsValues(t), kfvOp(t));
         }
+        else if (table_name == STATE_VLAN_MEMBER_TABLE_NAME)
+        {
+            doVlanMemberTask(kfvKey(t), kfvOp(t));
+        }
         else
         {
             vector<string> keys = tokenize(kfvKey(t), config_db_key_delimiter);
@@ -1472,17 +1526,181 @@ void IntfMgr::doTask(Consumer &consumer)
     }
 }
 
+void IntfMgr::sendGratuitousArp(const string &alias, const IpAddress &ip)
+{
+    SWSS_LOG_ENTER();
+
+    if (!m_garpEnabled || !ip.isV4() ||
+            !alias.compare(0, strlen(LOOPBACK_PREFIX), LOOPBACK_PREFIX))
+    {
+        return;
+    }
+
+    /* One unsolicited (gratuitous) ARP request broadcast to the hosts on the segment, carrying
+     * the address as both sender and target, without waiting for replies. The sender address
+     * must be given explicitly because arping otherwise picks the primary address of the
+     * interface, which is the wrong one for any additional address. */
+    stringstream cmd;
+    string res;
+
+    cmd << ARPING_CMD << " -q -w 0 -c 1 -U -i " << shellquote(alias)
+        << " -S " << shellquote(ip.to_string()) << " " << shellquote(ip.to_string()) << " 2>&1";
+
+    int ret = swss::exec(cmd.str(), res);
+
+    /* Nobody replies to a gratuitous ARP, so a non-zero exit status without an error message is normal */
+    if (ret != 0 && !res.empty())
+    {
+        SWSS_LOG_WARN("Failed to send gratuitous ARP for %s on %s: %s", ip.to_string().c_str(), alias.c_str(), res.c_str());
+    }
+}
+
+/* Whether the link of an interface is up, going by the link state published in the state DB.
+ * Only a published "down" state makes this false. VLAN interfaces, which carry no state of
+ * their own, are assumed up so that a missing state never keeps an address from being
+ * advertised. Anything else without a published state is assumed down instead, since it
+ * should have one (ports and LAGs publish it, host sub-interfaces inherit it from their parent).
+ * The admin status is deliberately not used, as an interface being enabled doesn't mean its link is up. */
+bool IntfMgr::isIntfLinkUp(const string &alias)
+{
+    SWSS_LOG_ENTER();
+
+    string oper;
+    bool known = false;
+
+    /* Ports publish the kernel IFF_RUNNING flag as netdev_oper_status, LAGs their carrier as oper_status */
+    if (!alias.compare(0, strlen(LAG_PREFIX), LAG_PREFIX) || !alias.compare(0, strlen(SUBINTF_LAG_PREFIX), SUBINTF_LAG_PREFIX))
+    {
+        known = m_stateLagTable.hget(alias, "oper_status", oper);
+    }
+    else if (!alias.compare(0, strlen(VLAN_PREFIX), VLAN_PREFIX))
+    {
+        return true;
+    }
+    else
+    {
+        known = m_statePortTable.hget(alias, "netdev_oper_status", oper);
+    }
+
+    if (!known)
+    {
+        /* A host sub-interface follows the link state of its parent port or LAG.
+         * parentIntf() is empty for names without a dot, which are not sub-interfaces. */
+        string parent = subIntf(alias).parentIntf();
+
+        if (!parent.empty())
+        {
+            return isIntfLinkUp(parent);
+        }
+
+        /* Not a sub-interface and no state published: unknown, assume down */
+        return false;
+    }
+
+    return oper == "up";
+}
+
+void IntfMgr::sendIntfGratuitousArps(const string &alias)
+{
+    SWSS_LOG_ENTER();
+
+    auto it = m_intfV4Addresses.find(alias);
+
+    if (it == m_intfV4Addresses.end())
+    {
+        return;
+    }
+
+    for (const auto &addr : it->second)
+    {
+        sendGratuitousArp(alias, IpAddress(addr));
+    }
+}
+
+void IntfMgr::onIntfLinkUp(const string &alias)
+{
+    SWSS_LOG_ENTER();
+
+    if (!m_garpEnabled)
+    {
+        return;
+    }
+
+    /* The port or LAG itself, the host sub-interfaces stacked on it, and the VLAN
+     * interfaces it is a member of, since those get their link from their members */
+    set<string> intfs = { alias };
+    vector<string> members;
+
+    for (const auto &entry : m_intfV4Addresses)
+    {
+        if (subIntf(entry.first).parentIntf() == alias)
+        {
+            intfs.insert(entry.first);
+        }
+    }
+
+    m_cfgVlanMemberTable.getKeys(members);
+    for (const auto &member : members)
+    {
+        auto keys = tokenize(member, config_db_key_delimiter);
+
+        if (keys.size() == 2 && keys[1] == alias)
+        {
+            intfs.insert(keys[0]);
+        }
+    }
+
+    for (const auto &intf : intfs)
+    {
+        sendIntfGratuitousArps(intf);
+    }
+}
+
+void IntfMgr::doVlanMemberTask(const string& key, string op)
+{
+    SWSS_LOG_ENTER();
+
+    if (op != SET_COMMAND || !m_garpEnabled)
+    {
+        return;
+    }
+
+    /* vlanmgrd publishes "Vlan<id>|<member>" once the member has been added to the VLAN in the
+     * kernel, which is when the VLAN addresses can reach the hosts behind that member. */
+    auto keys = tokenize(key, config_db_key_delimiter);
+
+    if (keys.size() != 2 || !isIntfLinkUp(keys[1]))
+    {
+        return;
+    }
+
+    sendIntfGratuitousArps(keys[0]);
+}
+
 void IntfMgr::doPortTableTask(const string& key, vector<FieldValueTuple> data, string op)
 {
     if (op == SET_COMMAND)
     {
+        bool admin_up = false;
+        bool oper_known = false;
+        bool oper_up = false;
+
         for (auto idx : data)
         {
             const auto &field = fvField(idx);
             const auto &value = fvValue(idx);
 
+            /* Ports publish the kernel link state as netdev_oper_status, LAGs as oper_status */
+            if (field == "netdev_oper_status" || field == "oper_status")
+            {
+                oper_known = true;
+                oper_up = (value == "up");
+            }
+
             if (field == "admin_status")
             {
+                admin_up = (value == "up");
+
                 SWSS_LOG_INFO("Port %s Admin %s", key.c_str(), value.c_str());
                 updateSubIntfAdminStatus(key, value);
 
@@ -1496,6 +1714,13 @@ void IntfMgr::doPortTableTask(const string& key, vector<FieldValueTuple> data, s
                 SWSS_LOG_INFO("Port %s MTU %s", key.c_str(), value.c_str());
                 updateSubIntfMtu(key, value);
             }
+        }
+
+        /* The link state of the notification wins over the admin state when both are present.
+         * An admin up notification alone doesn't mean the link is up, so check the published state. */
+        if (oper_known ? oper_up : (admin_up && isIntfLinkUp(key)))
+        {
+            onIntfLinkUp(key);
         }
     }
 }
