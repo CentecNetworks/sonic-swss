@@ -194,7 +194,10 @@ supervisorctl start tunnelmgrd
 supervisorctl start fabricmgrd
 
 # Start arp_update when VLAN exists
-VLAN=`sonic-cfggen -d -v 'VLAN.keys() | join(" ") if VLAN'`
-if [ "$VLAN" != "" ]; then
-    supervisorctl start arp_update
-fi
+#VLAN=`sonic-cfggen -d -v 'VLAN.keys() | join(" ") if VLAN'`
+#if [ "$VLAN" != "" ]; then
+#    supervisorctl start arp_update
+#fi
+# Start arp_update unconditionally: it keeps the neighbors of the L3 interfaces alive,
+# and L3 interfaces can also be configured after the container has started
+supervisorctl start arp_update
