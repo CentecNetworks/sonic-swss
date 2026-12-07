@@ -51,7 +51,10 @@ private:
     void setIntfIp(const std::string &alias, const std::string &opCmd, const IpPrefix &ipPrefix);
     void setIntfVrf(const std::string &alias, const std::string &vrfName);
     void setIntfMac(const std::string &alias, const std::string &macAddr);
+    // MPLS is not supported on this platform, re-enable with "#if 1" (see setIntfMpls() in intfmgr.cpp)
+#if 0
     bool setIntfMpls(const std::string &alias, const std::string &mpls);
+#endif
     void setIntfState(const std::string &alias, bool isUp);
     void setSagFdbEntry(const std::string &op, const std::string &alias, const std::string &mac_str);
 

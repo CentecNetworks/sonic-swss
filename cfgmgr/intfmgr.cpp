@@ -257,6 +257,18 @@ void IntfMgr::setIntfVrf(const string &alias, const string &vrfName)
     }
 }
 
+/*
+ * MPLS per-interface input sysctl is temporarily disabled on this platform.
+ * The kernel is built without MPLS support, so /proc/sys/net/mpls does not
+ * exist and every non-loopback interface SET ends up running
+ * "sysctl -w net.mpls.conf.<alias>.input=0" (mpls is empty when not configured),
+ * which only produces "sysctl: cannot stat /proc/sys/net/mpls/conf/<alias>/input:
+ * No such file or directory" in the log. The return code was already ignored for
+ * the empty case, so nothing else changes by skipping it.
+ * Change to "#if 1" to re-enable together with the call site in doIntfGeneralTask()
+ * and the declaration in intfmgr.h once the platform supports MPLS.
+ */
+#if 0
 bool IntfMgr::setIntfMpls(const string &alias, const string& mpls)
 {
     stringstream cmd;
@@ -283,6 +295,7 @@ bool IntfMgr::setIntfMpls(const string &alias, const string& mpls)
     }
     return true;
 }
+#endif
 
 void IntfMgr::setIntfState(const string &alias, bool isUp)
 {
@@ -1029,12 +1042,19 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
                 data.push_back(fvTuple);
             }
 
+            /*
+             * MPLS sysctl is disabled on this platform (kernel has no MPLS
+             * support, see setIntfMpls() above). Re-enable with "#if 1" once
+             * the platform supports MPLS.
+             */
+#if 0
             /* Set mpls */
             if (!setIntfMpls(alias, mpls))
             {
                 SWSS_LOG_ERROR("Failed to set MPLS to \"%s\" for the \"%s\" interface", mpls.c_str(), alias.c_str());
                 return false;
             }
+#endif
             if (!mpls.empty())
             {
                 FieldValueTuple fvTuple("mpls", mpls);
