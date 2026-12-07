@@ -91,13 +91,13 @@ IntfMgr::IntfMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, c
     string grat_arp_send;
     if (cfgDeviceMetaDataTable.hget("localhost", GARP_SEND_CFG_FIELD, grat_arp_send))
     {
-        if (grat_arp_send == "disabled")
+        if (grat_arp_send == "disable")
         {
             m_garpEnabled = false;
         }
-        else if (grat_arp_send != "enabled")
+        else if (grat_arp_send != "enable")
         {
-            SWSS_LOG_WARN("Invalid %s value \"%s\" in DEVICE_METADATA, expecting \"enabled\" or \"disabled\", keeping gratuitous ARP enabled",
+            SWSS_LOG_WARN("Invalid %s value \"%s\" in DEVICE_METADATA, expecting \"enable\" or \"disable\", keeping gratuitous ARP enabled",
                           GARP_SEND_CFG_FIELD, grat_arp_send.c_str());
         }
     }

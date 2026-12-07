@@ -9,7 +9,7 @@
 #include <string>
 #include <set>
 
-/* DEVICE_METADATA field controlling gratuitous ARP sending, "enabled" (default) or "disabled" */
+/* DEVICE_METADATA field controlling gratuitous ARP sending, "enable" (default) or "disable" */
 #define GARP_SEND_CFG_FIELD "grat_arp_send"
 
 struct SubIntfInfo

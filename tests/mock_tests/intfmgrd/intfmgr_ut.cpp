@@ -312,7 +312,7 @@ namespace intfmgr_ut
     TEST_F(IntfMgrTest, testGarpDisabledByDeviceMetadata)
     {
         swss::Table metadata(m_config_db.get(), CFG_DEVICE_METADATA_TABLE_NAME);
-        metadata.set("localhost", {{GARP_SEND_CFG_FIELD, "disabled"}});
+        metadata.set("localhost", {{GARP_SEND_CFG_FIELD, "disable"}});
         swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
         setIntfReady(intfmgr, "Ethernet0");
         ASSERT_FALSE(intfmgr.m_garpEnabled);
@@ -324,9 +324,10 @@ namespace intfmgr_ut
 
     TEST_F(IntfMgrTest, testGarpKeptEnabledOnInvalidDeviceMetadataValue)
     {
-        /* An unknown value only warns, gratuitous ARP stays enabled */
+        /* An unknown value, including the old "disabled" spelling, only warns and
+         * gratuitous ARP stays enabled */
         swss::Table metadata(m_config_db.get(), CFG_DEVICE_METADATA_TABLE_NAME);
-        metadata.set("localhost", {{GARP_SEND_CFG_FIELD, "disable"}});
+        metadata.set("localhost", {{GARP_SEND_CFG_FIELD, "disabled"}});
         swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
         setIntfReady(intfmgr, "Ethernet0");
         ASSERT_TRUE(intfmgr.m_garpEnabled);
