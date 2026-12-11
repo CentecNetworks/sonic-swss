@@ -160,14 +160,18 @@ static inline std::uint32_t toUInt32(const std::string &hexStr)
 }
 
 template<typename T>
-static inline T toInt(const std::string &hexStr)
+static inline T toInt(const std::string &str)
 {
-    if (hexStr.substr(0, 2) != "0x")
+    try
     {
-        throw std::invalid_argument("Invalid argument: '" + hexStr + "'");
+        /* "0x"-prefixed hex and decimal (including negative, e.g. "-8") values */
+        return to_int<T>(str);
     }
-
-    return to_int<T>(hexStr);
+    catch (const std::invalid_argument &)
+    {
+        /* bare hex value without "0x" prefix, e.g. "2f" */
+        return to_int<T>("0x" + str);
+    }
 }
 
 static inline std::int16_t toInt16(const std::string &hexStr)
