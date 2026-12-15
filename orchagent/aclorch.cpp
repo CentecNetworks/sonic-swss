@@ -4045,6 +4045,11 @@ void AclOrch::initDefaultTableTypes(const string& platform, const string& sub_pl
             .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_L4_SRC_PORT))
             .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_L4_DST_PORT))
             .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_TCP_FLAGS))
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_IN_PORTS))
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_DSCP))
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_ECN))
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_BTH_OPCODE))
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_AETH_SYNDROME))
             .build()
     );
 
@@ -4168,6 +4173,11 @@ void AclOrch::initDefaultTableTypes(const string& platform, const string& sub_pl
      * |------------------------------------------------------------------|
      * | MATCH_IN_PORTS    |      √       |      √       |                |
      * |------------------------------------------------------------------|
+     * | MATCH_DSCP        |      √       |      √       |                |
+     * | MATCH_ECN         |      √       |      √       |                |
+     * | MATCH_BTH_OPCODE  |      √       |      √       |                |
+     * | MATCH_AETH_SYNDROME|     √       |      √       |                |
+     * |------------------------------------------------------------------|
      */
 
     if (isAclMirrorV4Supported())
@@ -4196,6 +4206,9 @@ void AclOrch::initDefaultTableTypes(const string& platform, const string& sub_pl
             .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_TCP_FLAGS))
             .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_IN_PORTS))
             .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_DSCP))
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_ECN))
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_BTH_OPCODE))
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_AETH_SYNDROME))
             .withMatch(make_shared<AclTableRangeMatch>(set<sai_acl_range_type_t>{
                 {SAI_ACL_RANGE_TYPE_L4_SRC_PORT_RANGE, SAI_ACL_RANGE_TYPE_L4_DST_PORT_RANGE}}));
 
