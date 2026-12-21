@@ -15,6 +15,13 @@ extern "C" {
 #define PFC_WD_HW_RESTORATION_TIME_MIN     "RESTORATION_TIME_MIN"
 #define PFC_WD_HW_RESTORATION_TIME_MAX     "RESTORATION_TIME_MAX"
 
+/* COUNTERS_DB fields written only when updateCounters is set (centec platform) */
+#define PFC_WD_STATUS_FIELD                   "PFC_WD_STATUS"
+#define PFC_WD_STATUS_STORMED                 "stormed"
+#define PFC_WD_STATUS_OPERATIONAL             "operational"
+#define PFC_WD_QUEUE_STATS_DEADLOCK_DETECTED  "PFC_WD_QUEUE_STATS_DEADLOCK_DETECTED"
+#define PFC_WD_QUEUE_STATS_DEADLOCK_RESTORED  "PFC_WD_QUEUE_STATS_DEADLOCK_RESTORED"
+
 enum class PfcWdRecoveryMode
 {
     Software,   // software detection and action
@@ -31,7 +38,8 @@ public:
     PfcWdHwOrch(DBConnector *db, vector<string> &tableNames,
                 const vector<sai_port_stat_t> &portStatIds,
                 const vector<sai_queue_stat_t> &queueStatIds,
-                const vector<sai_queue_attr_t> &queueAttrIds);
+                const vector<sai_queue_attr_t> &queueAttrIds,
+                bool updateCounters = false);
     virtual ~PfcWdHwOrch(void);
 
     // Implementation-specific methods
@@ -77,6 +85,15 @@ private:
 
     // STATE_DB for hardware watchdog state
     shared_ptr<Table> m_pfcWdHwStateTable;
+
+    /*
+     * COUNTERS_DB state-flip stats, enabled for centec:
+     * the hardware watchdog needs no FlexCounter (SAI deadlock events drive it),
+     * so status and storm counts are written here.
+     */
+    const bool c_updateCounters = false;
+    shared_ptr<DBConnector> m_countersDb;
+    shared_ptr<Table> m_countersTable;
 
     // PFC deadlock notifications, forwarded from the SAI callback thread
     shared_ptr<DBConnector> m_notificationsDb;

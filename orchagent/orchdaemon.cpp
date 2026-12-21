@@ -921,6 +921,33 @@ bool OrchDaemon::init()
                     PFC_WD_POLL_MSECS));
         // LCOV_EXCL_STOP
     }
+    else if (platform == CTC_PLATFORM_SUBSTRING)
+    {
+        /*
+         * PfcWdHwOrch does not read these id lists:
+         * the hardware watchdog is driven by SAI deadlock events,
+         * stats polling (FlexCounter) is used by the software watchdog only.
+         */
+        static const vector<sai_port_stat_t> portStatIds = {};
+        static const vector<sai_queue_stat_t> queueStatIds = {};
+        static const vector<sai_queue_attr_t> queueAttrIds = {};
+
+        if (gSwitchOrch->checkPfcDldrEnable())
+        {
+            SWSS_LOG_NOTICE("Starting hardware-based pfc watchdog");
+            m_orchList.push_back(new PfcWdHwOrch(
+                        m_configDb,
+                        pfc_wd_tables,
+                        portStatIds,
+                        queueStatIds,
+                        queueAttrIds,
+                        true));
+        }
+        else
+        {
+            SWSS_LOG_NOTICE("centec: DLDR unsupported, pfc watchdog not instantiated");
+        }
+    }
 
     m_orchList.push_back(&CounterCheckOrch::getInstance(m_configDb));
 

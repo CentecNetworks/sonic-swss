@@ -19,11 +19,15 @@ extern PortsOrch *gPortsOrch;
 PfcWdHwOrch::PfcWdHwOrch(DBConnector *db, vector<string> &tableNames,
                          const vector<sai_port_stat_t> &portStatIds,
                          const vector<sai_queue_stat_t> &queueStatIds,
-                         const vector<sai_queue_attr_t> &queueAttrIds):
+                         const vector<sai_queue_attr_t> &queueAttrIds,
+                         bool updateCounters):
     PfcWdBaseOrch(db, tableNames),
     c_portStatIds(portStatIds),
     c_queueStatIds(queueStatIds),
     c_queueAttrIds(queueAttrIds),
+    c_updateCounters(updateCounters),
+    m_countersDb(make_shared<DBConnector>("COUNTERS_DB", 0)),
+    m_countersTable(make_shared<Table>(m_countersDb.get(), COUNTERS_TABLE)),
     m_detectionTimeMin(0),
     m_detectionTimeMax(0),
     m_restorationTimeMin(0),
@@ -243,6 +247,19 @@ void PfcWdHwOrch::onQueuePfcDeadlock(uint32_t count, sai_queue_deadlock_notifica
 
                     this->report_pfc_storm(notification.queue_id, port_id,
                                           queue_index, port_alias, "");
+
+                    if (c_updateCounters)
+                    {
+                        const auto queueKey = sai_serialize_object_id(notification.queue_id);
+                        uint64_t detected = 0;
+                        string current;
+                        if (m_countersTable->hget(queueKey, PFC_WD_QUEUE_STATS_DEADLOCK_DETECTED, current))
+                        {
+                            detected = static_cast<uint64_t>(stoull(current));
+                        }
+                        m_countersTable->hset(queueKey, PFC_WD_STATUS_FIELD, PFC_WD_STATUS_STORMED);
+                        m_countersTable->hset(queueKey, PFC_WD_QUEUE_STATS_DEADLOCK_DETECTED, to_string(detected + 1));
+                    }
                 }
             }
             else
@@ -271,6 +288,19 @@ void PfcWdHwOrch::onQueuePfcDeadlock(uint32_t count, sai_queue_deadlock_notifica
 
                     this->report_pfc_restored(notification.queue_id, port_id,
                                              queue_index, port_alias);
+
+                    if (c_updateCounters)
+                    {
+                        const auto queueKey = sai_serialize_object_id(notification.queue_id);
+                        uint64_t restored = 0;
+                        string current;
+                        if (m_countersTable->hget(queueKey, PFC_WD_QUEUE_STATS_DEADLOCK_RESTORED, current))
+                        {
+                            restored = static_cast<uint64_t>(stoull(current));
+                        }
+                        m_countersTable->hset(queueKey, PFC_WD_STATUS_FIELD, PFC_WD_STATUS_OPERATIONAL);
+                        m_countersTable->hset(queueKey, PFC_WD_QUEUE_STATS_DEADLOCK_RESTORED, to_string(restored + 1));
+                    }
                 }
             }
             else

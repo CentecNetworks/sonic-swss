@@ -145,6 +145,15 @@ Create/update two tables: profile (in m_cfgBufferProfileTable) and port buffer (
 */
 task_process_status BufferMgr::doSpeedUpdateTask(string port)
 {
+    /*
+     * Lossless buffer profiles on Centec ASICs are managed by manual/pre-provisioned configuration directly.
+     * Skip the cable-length + speed based dynamic calculation to avoid endless retry loops and overwriting manual entries.
+     */
+    if (m_platform == "centec")
+    {
+        return task_process_status::task_success;
+    }
+
     string cable;
     string speed;
     string pfc_enable;
