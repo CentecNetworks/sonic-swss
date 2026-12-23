@@ -11,6 +11,8 @@
 #include "nexthopkey.h"
 #include "producerstatetable.h"
 #include "schema.h"
+#include "dbconnector.h"
+#include "table.h"
 #include "bfdorch.h"
 #include "bulker.h"
 
@@ -182,6 +184,9 @@ private:
 
     unique_ptr<Table> m_tableVoqSystemNeighTable;
     unique_ptr<Table> m_stateSystemNeighTable;
+    unique_ptr<DBConnector> m_stateNeighDb;
+    unique_ptr<Table> m_stateNeighTable;
+    void updateNeighState(const NeighborEntry &neighborEntry, const MacAddress &mac, bool programmed);
     bool getSystemPortNeighEncapIndex(string &alias, IpAddress &ip, uint32_t &encap_index);
     bool addVoqEncapIndex(string &alias, IpAddress &ip, vector<sai_attribute_t> &neighbor_attrs);
     void voqSyncAddNeigh(string &alias, IpAddress &ip_address, const MacAddress &mac, sai_neighbor_entry_t &neighbor_entry);

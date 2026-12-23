@@ -44,6 +44,10 @@ NeighOrch::NeighOrch(DBConnector *appDb, string tableName, IntfsOrch *intfsOrch,
 {
     SWSS_LOG_ENTER();
 
+    // STATE_DB NEIGH_TABLE writer (state=ok = programmed to ASIC)
+    m_stateNeighDb = make_unique<DBConnector>("STATE_DB", 0);
+    m_stateNeighTable = make_unique<Table>(m_stateNeighDb.get(), STATE_NEIGH_TABLE_NAME);
+
     m_fdbOrch->attach(this);
 
     // Some UTs instantiate NeighOrch but gBfdOrch is null, it is not null in orchagent
@@ -69,6 +73,41 @@ NeighOrch::NeighOrch(DBConnector *appDb, string tableName, IntfsOrch *intfsOrch,
 NeighOrch::~NeighOrch()
 {
     gNeighOrch = nullptr;
+}
+
+void NeighOrch::updateNeighState(const NeighborEntry &neighborEntry, const MacAddress &mac, bool programmed)
+{
+    SWSS_LOG_ENTER();
+
+    if (!m_stateNeighTable)
+    {
+        return;
+    }
+
+    string key = neighborEntry.alias + "|" + neighborEntry.ip_address.to_string();
+
+    try
+    {
+        if (programmed)
+        {
+            vector<FieldValueTuple> fvs;
+            fvs.emplace_back("neigh", mac.to_string());
+            fvs.emplace_back("state", "ok");
+            m_stateNeighTable->set(key, fvs);
+        }
+        else
+        {
+            m_stateNeighTable->del(key);
+        }
+    }
+    catch (const std::exception &e)
+    {
+        SWSS_LOG_ERROR("Failed to update STATE_DB NEIGH_TABLE %s: %s", key.c_str(), e.what());
+    }
+    catch (...)
+    {
+        SWSS_LOG_ERROR("Failed to update STATE_DB NEIGH_TABLE %s: unknown error", key.c_str());
+    }
 }
 
 void NeighOrch::detachObservers()
@@ -1515,6 +1554,7 @@ bool NeighOrch::addNeighbor(NeighborContext& ctx)
             /* The fdb is still in vxlan port, just save neighbor info */
             SWSS_LOG_NOTICE("Mac %s is still in vxlan port, skip hw programming!", macAddress.to_string().c_str());
             m_syncdNeighbors[neighborEntry] = { macAddress, hw_config, 0, prefix_route };
+            updateNeighState(neighborEntry, macAddress, false);
             return true;
         }
     }
@@ -1697,6 +1737,8 @@ bool NeighOrch::addNeighbor(NeighborContext& ctx)
     NeighborUpdate update = { neighborEntry, macAddress, true };
     notify(SUBJECT_TYPE_NEIGH_CHANGE, static_cast<void *>(&update));
 
+    updateNeighState(neighborEntry, macAddress, hw_config);
+
     if(isVoqChassisDbInUse())
     {
         //Sync the neighbor to add to the CHASSIS_APP_DB
@@ -1868,6 +1910,7 @@ bool NeighOrch::removeNeighbor(NeighborContext& ctx, bool disable)
     if (disable)
     {
         m_syncdNeighbors[neighborEntry].hw_configured = false;
+        updateNeighState(neighborEntry, MacAddress(), false);
         return true;
     }
 
@@ -1876,6 +1919,8 @@ bool NeighOrch::removeNeighbor(NeighborContext& ctx, bool disable)
 
     NeighborUpdate update = { neighborEntry, MacAddress(), false };
     notify(SUBJECT_TYPE_NEIGH_CHANGE, static_cast<void *>(&update));
+
+    updateNeighState(neighborEntry, MacAddress(), false);
 
     if(isVoqChassisDbInUse())
     {
@@ -1921,7 +1966,8 @@ bool NeighOrch::processBulkEnableNeighbor(NeighborContext& ctx)
     copy(neighbor_entry.ip_address, ip_address);
 
     MuxOrch* mux_orch = gDirectory.get<MuxOrch*>();
-    if (mux_orch->isNeighborActive(ip_address, macAddress, alias))
+    bool neighActive = mux_orch && mux_orch->isNeighborActive(ip_address, macAddress, alias);
+    if (neighActive)
     {
         status = *it_status++;
         if (status != SAI_STATUS_SUCCESS)
@@ -1930,6 +1976,8 @@ bool NeighOrch::processBulkEnableNeighbor(NeighborContext& ctx)
             {
                 SWSS_LOG_INFO("Neighbor exists: neighbor %s on %s, skipping: status:%s",
                            macAddress.to_string().c_str(), alias.c_str(), sai_serialize_status(status).c_str());
+                // Already in ASIC: mark state=ok (clears stale STATE_DB entry)
+                updateNeighState(neighborEntry, macAddress, true);
                 return true;
             }
             else
@@ -1982,11 +2030,15 @@ bool NeighOrch::processBulkEnableNeighbor(NeighborContext& ctx)
                 gCrmOrch->decCrmResUsedCounter(CrmResourceType::CRM_IPV6_NEIGHBOR);
             }
 
+            updateNeighState(neighborEntry, macAddress, false);
             return false;
         }
     }
 
     m_syncdNeighbors[neighborEntry] = { macAddress, true };
+
+    // Mux standby neighbors are not programmed to ASIC: do not mark state=ok
+    updateNeighState(neighborEntry, macAddress, !(mux_orch != nullptr && !neighActive));
 
     NeighborUpdate update = { neighborEntry, macAddress, true };
     notify(SUBJECT_TYPE_NEIGH_CHANGE, static_cast<void *>(&update));
@@ -2096,6 +2148,7 @@ bool NeighOrch::processBulkDisableNeighbor(NeighborContext& ctx)
 
     /* Do not delete entry from cache for disable request */
     m_syncdNeighbors[neighborEntry].hw_configured = false;
+    updateNeighState(neighborEntry, MacAddress(), false);
     return true;
 }
 
@@ -3196,6 +3249,7 @@ bool NeighOrch::addZeroMacTunnelRoute(const NeighborEntry& entry, const MacAddre
     if (mux_orch->isStandaloneTunnelRouteInstalled(entry.ip_address))
     {
         m_syncdNeighbors[entry] = { mac, false };
+        updateNeighState(entry, mac, false);
         return true;
     }
 
