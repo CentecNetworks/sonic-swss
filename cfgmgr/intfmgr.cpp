@@ -29,6 +29,14 @@ using namespace swss;
 
 #define LOOPBACK_DEFAULT_MTU_STR "65536"
 #define DEFAULT_MTU_STR 9100
+/*
+ * Upstream kernel default for neigh base_reachable_time (seconds). Only used
+ * as a fallback when reading the platform default sysctl fails: SONiC images
+ * set net.ipv4/net.ipv6.neigh.default.base_reachable_time_ms=1800000
+ * (files/image_config/sysctl/90-sonic.conf), so the effective platform default
+ * is 1800 seconds, read at runtime by getDefaultArpTimeout().
+ */
+#define DEFAULT_ARP_TIMEOUT "30"
 extern MacAddress gMacAddress;
 extern MacAddress gSagMacAddress;
 
@@ -99,6 +107,22 @@ IntfMgr::IntfMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, c
         {
             SWSS_LOG_WARN("Invalid %s value \"%s\" in DEVICE_METADATA, expecting \"enable\" or \"disable\", keeping gratuitous ARP enabled",
                           GARP_SEND_CFG_FIELD, grat_arp_send.c_str());
+        }
+    }
+
+    string arp_timeout;
+    if (cfgDeviceMetaDataTable.hget("localhost", "arp_timeout", arp_timeout) && !arp_timeout.empty())
+    {
+        if (arp_timeout.find_first_not_of("0123456789") == string::npos)
+        {
+            m_globalArpTimeout = arp_timeout;
+            SWSS_LOG_NOTICE("Global ARP/ND aging time is configured as %s seconds",
+                            arp_timeout.c_str());
+        }
+        else
+        {
+            SWSS_LOG_WARN("Invalid arp_timeout value \"%s\" in DEVICE_METADATA, ignoring",
+                          arp_timeout.c_str());
         }
     }
 
@@ -1042,6 +1066,12 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
                 data.push_back(fvTuple);
             }
 
+            /* Apply the global dynamic ARP/ND aging time, if configured */
+            if (!m_globalArpTimeout.empty())
+            {
+                setIntfArpTimeout(alias, m_globalArpTimeout);
+            }
+
             /*
              * MPLS sysctl is disabled on this platform (kernel has no MPLS
              * support, see setIntfMpls() above). Re-enable with "#if 1" once
@@ -1483,6 +1513,12 @@ void IntfMgr::doTask(Consumer &consumer)
         }
         else
         {
+            if (table_name == CFG_DEVICE_METADATA_TABLE_NAME)
+            {
+                doDeviceMetadataTask(consumer);
+                break;
+            }
+
             vector<string> keys = tokenize(kfvKey(t), config_db_key_delimiter);
             const vector<FieldValueTuple>& data = kfvFieldsValues(t);
             string op = kfvOp(t);
@@ -1812,6 +1848,147 @@ bool IntfMgr::enableIpv6Flag(const string &alias)
     int ret = swss::exec(cmd.str(), temp_res);
     SWSS_LOG_INFO("disable_ipv6 flag is set to 0 for iface: %s, cmd: %s, ret: %d", alias.c_str(), cmd.str().c_str(), ret);
     return (ret == 0) ? true : false;
+}
+
+/*
+ * Set the dynamic ARP/ND aging time on an interface. Maps to the kernel
+ * neighbor sysctls net.ipv4.neigh.<alias>.base_reachable_time and
+ * net.ipv6.neigh.<alias>.base_reachable_time (seconds): the REACHABLE
+ * lifetime of a dynamically learned neighbor entry. Static (NUD_PERMANENT)
+ * entries are not affected by these sysctls.
+ */
+bool IntfMgr::setIntfArpTimeout(const string &alias, const string &timeout)
+{
+    stringstream cmd;
+    string res;
+
+    cmd << "sysctl -w net.ipv4.neigh." << shellquote(alias)
+        << ".base_reachable_time=" << timeout;
+    int ret = swss::exec(cmd.str(), res);
+    if (ret)
+    {
+        SWSS_LOG_ERROR("Failed to set ARP aging time %s on %s, cmd: %s, rc: %d",
+                       timeout.c_str(), alias.c_str(), cmd.str().c_str(), ret);
+        return false;
+    }
+
+    cmd.str("");
+    cmd << "sysctl -w net.ipv6.neigh." << shellquote(alias)
+        << ".base_reachable_time=" << timeout;
+    ret = swss::exec(cmd.str(), res);
+    if (ret)
+    {
+        SWSS_LOG_ERROR("Failed to set ND aging time %s on %s, cmd: %s, rc: %d",
+                       timeout.c_str(), alias.c_str(), cmd.str().c_str(), ret);
+        return false;
+    }
+
+    SWSS_LOG_NOTICE("Set ARP/ND aging time to %ss on %s", timeout.c_str(), alias.c_str());
+    return true;
+}
+
+/*
+ * The platform default aging time is read at runtime from the "default"
+ * neighbor sysctl domain: SONiC images set
+ * net.ipv4/net.ipv6.neigh.default.base_reachable_time_ms=1800000
+ * (files/image_config/sysctl/90-sonic.conf), so interfaces inherit 1800
+ * seconds rather than the upstream kernel default of 30.
+ */
+string IntfMgr::getDefaultArpTimeout()
+{
+    string res;
+    if (swss::exec("sysctl -n net.ipv4.neigh.default.base_reachable_time", res) == 0)
+    {
+        res.erase(res.find_last_not_of(" \n\r\t") + 1);
+        if (!res.empty() && res.find_first_not_of("0123456789") == string::npos)
+        {
+            return res;
+        }
+    }
+
+    return DEFAULT_ARP_TIMEOUT;
+}
+
+/*
+ * DEVICE_METADATA|localhost carries the global dynamic ARP/ND aging time
+ * (arp_timeout, seconds). On change, apply the new value - or the kernel
+ * default on removal - to every ready L3 interface. Interfaces created
+ * afterwards pick the value up in doIntfGeneralTask().
+ */
+void IntfMgr::doDeviceMetadataTask(Consumer &consumer)
+{
+    auto it = consumer.m_toSync.begin();
+    while (it != consumer.m_toSync.end())
+    {
+        KeyOpFieldsValuesTuple t = it->second;
+        string key = kfvKey(t);
+        string op = kfvOp(t);
+
+        if (key != "localhost")
+        {
+            it = consumer.m_toSync.erase(it);
+            continue;
+        }
+
+        string timeout;
+        for (auto idx : kfvFieldsValues(t))
+        {
+            if (fvField(idx) == "arp_timeout")
+            {
+                timeout = fvValue(idx);
+            }
+        }
+
+        if (op == SET_COMMAND && !timeout.empty())
+        {
+            if (timeout.find_first_not_of("0123456789") != string::npos)
+            {
+                SWSS_LOG_WARN("Invalid arp_timeout value \"%s\" in DEVICE_METADATA, ignoring",
+                              timeout.c_str());
+            }
+            else
+            {
+                m_globalArpTimeout = timeout;
+                applyGlobalArpTimeout(timeout);
+            }
+        }
+        else if ((op == DEL_COMMAND) ||
+                 (op == SET_COMMAND && timeout.empty() && !m_globalArpTimeout.empty()))
+        {
+            /* The field was removed (field level removal arrives as a SET
+             * without the field): restore the platform default on all interfaces. */
+            m_globalArpTimeout.clear();
+            applyGlobalArpTimeout(getDefaultArpTimeout());
+        }
+
+        it = consumer.m_toSync.erase(it);
+    }
+}
+
+/*
+ * Apply the aging time to every ready L3 interface. The ready set comes from
+ * the STATE_DB INTERFACE_TABLE interface level entries written by this
+ * daemon once an interface is created, which covers all interface types
+ * including sub interfaces.
+ */
+void IntfMgr::applyGlobalArpTimeout(const string &timeout)
+{
+    vector<string> keys;
+    m_stateIntfTable.getKeys(keys);
+
+    for (const auto &key : keys)
+    {
+        if (key.find(config_db_key_delimiter) != string::npos)
+        {
+            /* ip-prefix level entries are not interfaces */
+            continue;
+        }
+
+        setIntfArpTimeout(key, timeout);
+    }
+
+    SWSS_LOG_NOTICE("Applied ARP/ND aging time %ss to all ready interfaces",
+                    timeout.c_str());
 }
 
 void IntfMgr::replayLLIntfAddresses(const string &alias)

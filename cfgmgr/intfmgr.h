@@ -43,6 +43,7 @@ private:
     std::set<std::string> m_loopbackIntfList;
     std::set<std::string> m_pendingReplayIntfList;
     std::set<std::string> m_ipv6LinkLocalModeList;
+    std::string m_globalArpTimeout;
     std::map<std::string, std::set<std::string>> m_intfLLAddresses;
     std::map<std::string, std::set<std::string>> m_intfV4Addresses;
     std::string mySwitchType;
@@ -94,6 +95,10 @@ private:
 
     bool setIntfProxyArp(const std::string &alias, const std::string &proxy_arp);
     bool setIntfGratArp(const std::string &alias, const std::string &grat_arp);
+    bool setIntfArpTimeout(const std::string &alias, const std::string &timeout);
+    std::string getDefaultArpTimeout();
+    void doDeviceMetadataTask(Consumer &consumer);
+    void applyGlobalArpTimeout(const std::string &timeout);
 
     void updateSubIntfAdminStatus(const std::string &alias, const std::string &admin);
     void updateSubIntfMtu(const std::string &alias, const std::string &mtu);

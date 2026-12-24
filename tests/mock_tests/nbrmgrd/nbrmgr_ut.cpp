@@ -17,6 +17,7 @@ struct CapturedNeighborRequest
     unsigned int neighborFlags;
     int family;
     int messageFlags;
+    int messageType;
 };
 
 static std::vector<CapturedNeighborRequest> capturedNeighborRequests;
@@ -49,7 +50,7 @@ int __wrap_nl_send_auto(struct nl_sock *sk, struct nl_msg *msg)
     struct nlmsghdr *hdr = nlmsg_hdr(msg);
     struct ndmsg *nd = static_cast<struct ndmsg *>(NLMSG_DATA(hdr));
     capturedNeighborRequests.push_back(
-        {nd->ndm_state, nd->ndm_flags, nd->ndm_family, hdr->nlmsg_flags});
+        {nd->ndm_state, nd->ndm_flags, nd->ndm_family, hdr->nlmsg_flags, hdr->nlmsg_type});
     operationOrder.push_back("netlink");
     return mockNlSendResult;
 }
@@ -138,6 +139,93 @@ namespace nbrmgr_ut
             auto consumer = dynamic_cast<Consumer *>(nbrmgr.getExecutor(APP_NEIGH_FAILED_TABLE_NAME));
             EXPECT_NE(consumer, nullptr);
             return consumer && !consumer->m_toSync.empty();
+        }
+
+        /*
+         * The mocked SubscriberStateTable::pops only emits SET commands and
+         * consumes the backing table, so test events are pushed directly
+         * into the consumer's m_toSync and processed via doTask(), which
+         * keeps the mocked STATE_DB data intact for the gate checks.
+         */
+        void injectNeighConfigEvent(TestableNbrMgr& nbrmgr, const std::string& key, const std::string& op,
+                                    const std::vector<swss::FieldValueTuple>& fvs = {})
+        {
+            auto executor = nbrmgr.getExecutor(CFG_NEIGH_TABLE_NAME);
+            ASSERT_NE(executor, nullptr);
+            auto consumer = dynamic_cast<Consumer *>(executor);
+            ASSERT_NE(consumer, nullptr);
+            swss::KeyOpFieldsValuesTuple kco;
+            kfvKey(kco) = key;
+            kfvOp(kco) = op;
+            kfvFieldsValues(kco) = fvs;
+            consumer->m_toSync.erase(key);
+            consumer->m_toSync.emplace(key, kco);
+            nbrmgr.doTask(*consumer);
+        }
+
+        void injectStateIntfEvent(TestableNbrMgr& nbrmgr, const std::string& key, const std::string& op)
+        {
+            auto executor = nbrmgr.getExecutor(STATE_INTERFACE_TABLE_NAME);
+            ASSERT_NE(executor, nullptr);
+            auto consumer = dynamic_cast<Consumer *>(executor);
+            ASSERT_NE(consumer, nullptr);
+            swss::KeyOpFieldsValuesTuple kco;
+            kfvKey(kco) = key;
+            kfvOp(kco) = op;
+            consumer->m_toSync.erase(key);
+            consumer->m_toSync.emplace(key, kco);
+            nbrmgr.doTask(*consumer);
+        }
+
+        void injectStateTableEvent(TestableNbrMgr& nbrmgr, const std::string& tableName,
+                                   const std::string& key, const std::string& op,
+                                   const std::vector<swss::FieldValueTuple>& fvs)
+        {
+            auto executor = nbrmgr.getExecutor(tableName);
+            ASSERT_NE(executor, nullptr);
+            auto consumer = dynamic_cast<Consumer *>(executor);
+            ASSERT_NE(consumer, nullptr);
+            swss::KeyOpFieldsValuesTuple kco;
+            kfvKey(kco) = key;
+            kfvOp(kco) = op;
+            kfvFieldsValues(kco) = fvs;
+            consumer->m_toSync.erase(key);
+            consumer->m_toSync.emplace(key, kco);
+            nbrmgr.doTask(*consumer);
+        }
+
+        size_t pendingNeighConfigTasks(TestableNbrMgr& nbrmgr, const std::string& key)
+        {
+            auto executor = nbrmgr.getExecutor(CFG_NEIGH_TABLE_NAME);
+            auto consumer = dynamic_cast<Consumer *>(executor);
+            EXPECT_NE(consumer, nullptr);
+            return consumer ? consumer->m_toSync.count(key) : 0;
+        }
+
+        void markIntfReady(const std::string& alias)
+        {
+            swss::Table stateIntfTable(m_state_db.get(), STATE_INTERFACE_TABLE_NAME);
+            stateIntfTable.hset(alias, "vrf", "");
+        }
+
+        void addIntfPrefix(const std::string& alias, const std::string& prefix)
+        {
+            swss::Table stateIntfTable(m_state_db.get(), STATE_INTERFACE_TABLE_NAME);
+            stateIntfTable.hset(alias + "|" + prefix, "state", "ok");
+        }
+
+        void removeIntfPrefix(const std::string& alias, const std::string& prefix)
+        {
+            swss::Table stateIntfTable(m_state_db.get(), STATE_INTERFACE_TABLE_NAME);
+            stateIntfTable.del(alias + "|" + prefix);
+        }
+
+        void setStaticNeighConfig(const std::string& alias, const std::string& ip, const std::string& mac)
+        {
+            swss::Table neighTable(m_config_db.get(), CFG_NEIGH_TABLE_NAME);
+            neighTable.set(alias + "|" + ip,
+                           {{"neigh", mac},
+                            {"family", ip.find(':') == std::string::npos ? "IPv4" : "IPv6"}});
         }
     };
 
@@ -352,5 +440,346 @@ namespace nbrmgr_ut
         TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
 
         EXPECT_EQ(nbrmgr.getExecutor(APP_NEIGH_FAILED_TABLE_NAME), nullptr);
+    }
+
+    TEST_F(NbrMgrTest, SubscribesToStateIntfTable)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        EXPECT_NE(nbrmgr.getExecutor(STATE_INTERFACE_TABLE_NAME), nullptr);
+    }
+
+    TEST_F(NbrMgrTest, SubscribesToStatePortAndLagTables)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        EXPECT_NE(nbrmgr.getExecutor(STATE_PORT_TABLE_NAME), nullptr);
+        EXPECT_NE(nbrmgr.getExecutor(STATE_LAG_TABLE_NAME), nullptr);
+    }
+
+    /*
+     * Link up on a routed port replays its statically configured neighbors:
+     * the kernel flushed them (including NUD_PERMANENT) when the port went
+     * down and nothing else re-programs them.
+     */
+    TEST_F(NbrMgrTest, PortUpReplaysStaticNeigh)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        markIntfReady("Ethernet9");
+        addIntfPrefix("Ethernet9", "9.1.1.1/24");
+        setStaticNeighConfig("Ethernet9", "9.1.1.2", "00:00:00:00:00:01");
+
+        injectStateTableEvent(nbrmgr, STATE_PORT_TABLE_NAME, "Ethernet9", SET_COMMAND,
+                              {{"netdev_oper_status", "up"}});
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 1u);
+        EXPECT_EQ(capturedNeighborRequests[0].messageType, RTM_NEWNEIGH);
+        EXPECT_EQ(capturedNeighborRequests[0].state, NUD_PERMANENT);
+        EXPECT_EQ(capturedNeighborRequests[0].family, AF_INET);
+    }
+
+    /* Link down must not replay anything. */
+    TEST_F(NbrMgrTest, PortDownDoesNotReplay)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        markIntfReady("Ethernet9");
+        addIntfPrefix("Ethernet9", "9.1.1.1/24");
+        setStaticNeighConfig("Ethernet9", "9.1.1.2", "00:00:00:00:00:01");
+
+        injectStateTableEvent(nbrmgr, STATE_PORT_TABLE_NAME, "Ethernet9", SET_COMMAND,
+                              {{"netdev_oper_status", "down"}});
+
+        EXPECT_TRUE(capturedNeighborRequests.empty());
+    }
+
+    /* LAG link up replays the static neighbors of the LAG. */
+    TEST_F(NbrMgrTest, LagUpReplaysStaticNeigh)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        markIntfReady("PortChannel4");
+        addIntfPrefix("PortChannel4", "8.1.1.1/24");
+        setStaticNeighConfig("PortChannel4", "8.1.1.2", "00:00:00:00:00:02");
+
+        injectStateTableEvent(nbrmgr, STATE_LAG_TABLE_NAME, "PortChannel4", SET_COMMAND,
+                              {{"oper_status", "up"}});
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 1u);
+        EXPECT_EQ(capturedNeighborRequests[0].messageType, RTM_NEWNEIGH);
+        EXPECT_EQ(capturedNeighborRequests[0].state, NUD_PERMANENT);
+    }
+
+    /* A port coming up replays the static neighbors of its host sub-interfaces too. */
+    TEST_F(NbrMgrTest, PortUpReplaysSubInterfaceStaticNeigh)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        markIntfReady("Ethernet9.100");
+        addIntfPrefix("Ethernet9.100", "9.1.1.1/24");
+        setStaticNeighConfig("Ethernet9.100", "9.1.1.2", "00:00:00:00:00:03");
+
+        injectStateTableEvent(nbrmgr, STATE_PORT_TABLE_NAME, "Ethernet9", SET_COMMAND,
+                              {{"netdev_oper_status", "up"}});
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 1u);
+        EXPECT_EQ(capturedNeighborRequests[0].messageType, RTM_NEWNEIGH);
+        EXPECT_EQ(capturedNeighborRequests[0].state, NUD_PERMANENT);
+    }
+
+    /*
+     * Static neighbor SET with interface ready and a matching subnet prefix
+     * is programmed into the kernel as NUD_PERMANENT.
+     */
+    TEST_F(NbrMgrTest, SetStaticNeighApplied)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        markIntfReady("Vlan1000");
+        addIntfPrefix("Vlan1000", "192.168.0.1/24");
+
+        injectNeighConfigEvent(nbrmgr, "Vlan1000|192.168.0.50", SET_COMMAND,
+                               {{"neigh", "AA:BB:CC:DD:EE:FF"}, {"family", "IPv4"}});
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 1u);
+        EXPECT_EQ(capturedNeighborRequests[0].state, NUD_PERMANENT);
+        EXPECT_EQ(capturedNeighborRequests[0].family, AF_INET);
+        EXPECT_EQ(capturedNeighborRequests[0].messageType, RTM_NEWNEIGH);
+        EXPECT_NE(capturedNeighborRequests[0].messageFlags & NLM_F_CREATE, 0);
+        EXPECT_NE(capturedNeighborRequests[0].messageFlags & NLM_F_REPLACE, 0);
+        EXPECT_NE(capturedNeighborRequests[0].messageFlags & NLM_F_ACK, 0);
+        EXPECT_EQ(pendingNeighConfigTasks(nbrmgr, "Vlan1000|192.168.0.50"), 0u);
+    }
+
+    /* Without the interface state entry the SET is held, nothing is sent. */
+    TEST_F(NbrMgrTest, SetHeldWhenInterfaceNotReady)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        addIntfPrefix("Vlan1000", "192.168.0.1/24");
+
+        injectNeighConfigEvent(nbrmgr, "Vlan1000|192.168.0.50", SET_COMMAND,
+                               {{"neigh", "AA:BB:CC:DD:EE:FF"}, {"family", "IPv4"}});
+
+        EXPECT_TRUE(capturedNeighborRequests.empty());
+        EXPECT_EQ(pendingNeighConfigTasks(nbrmgr, "Vlan1000|192.168.0.50"), 1u);
+    }
+
+    /* A subnet-mismatching neighbor IP is held back. */
+    TEST_F(NbrMgrTest, SetHeldWhenNoMatchingSubnet)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        markIntfReady("Vlan1000");
+        addIntfPrefix("Vlan1000", "10.0.0.1/24");
+
+        injectNeighConfigEvent(nbrmgr, "Vlan1000|192.168.0.50", SET_COMMAND,
+                               {{"neigh", "AA:BB:CC:DD:EE:FF"}, {"family", "IPv4"}});
+
+        EXPECT_TRUE(capturedNeighborRequests.empty());
+        EXPECT_EQ(pendingNeighConfigTasks(nbrmgr, "Vlan1000|192.168.0.50"), 1u);
+    }
+
+    /* Link-local prefixes must not back a static neighbor. */
+    TEST_F(NbrMgrTest, SetHeldWhenOnlyLinkLocalSubnet)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        markIntfReady("Ethernet0");
+        addIntfPrefix("Ethernet0", "fe80::1/64");
+
+        injectNeighConfigEvent(nbrmgr, "Ethernet0|fe80::50", SET_COMMAND,
+                               {{"neigh", "AA:BB:CC:DD:EE:FE"}, {"family", "IPv6"}});
+
+        EXPECT_TRUE(capturedNeighborRequests.empty());
+        EXPECT_EQ(pendingNeighConfigTasks(nbrmgr, "Ethernet0|fe80::50"), 1u);
+    }
+
+    /* IPv6 static neighbor on a global prefix is programmed. */
+    TEST_F(NbrMgrTest, SetV6StaticNeighApplied)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        markIntfReady("Ethernet0");
+        addIntfPrefix("Ethernet0", "fc00::1/64");
+
+        injectNeighConfigEvent(nbrmgr, "Ethernet0|fc00::50", SET_COMMAND,
+                               {{"neigh", "AA:BB:CC:DD:EE:FE"}, {"family", "IPv6"}});
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 1u);
+        EXPECT_EQ(capturedNeighborRequests[0].state, NUD_PERMANENT);
+        EXPECT_EQ(capturedNeighborRequests[0].family, AF_INET6);
+        EXPECT_EQ(capturedNeighborRequests[0].messageType, RTM_NEWNEIGH);
+    }
+
+    /* CONFIG_DB DEL removes the kernel entry via RTM_DELNEIGH. */
+    TEST_F(NbrMgrTest, DelStaticNeighSendsRtmDelneigh)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        markIntfReady("Vlan1000");
+        addIntfPrefix("Vlan1000", "192.168.0.1/24");
+
+        injectNeighConfigEvent(nbrmgr, "Vlan1000|192.168.0.50", DEL_COMMAND,
+                               {{"neigh", "AA:BB:CC:DD:EE:FF"}, {"family", "IPv4"}});
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 1u);
+        EXPECT_EQ(capturedNeighborRequests[0].messageType, RTM_DELNEIGH);
+        EXPECT_EQ(capturedNeighborRequests[0].family, AF_INET);
+        EXPECT_EQ(capturedNeighborRequests[0].messageFlags & NLM_F_CREATE, 0);
+        EXPECT_NE(capturedNeighborRequests[0].messageFlags & NLM_F_ACK, 0);
+        EXPECT_EQ(pendingNeighConfigTasks(nbrmgr, "Vlan1000|192.168.0.50"), 0u);
+    }
+
+    /* DEL for an interface that is gone skips netlink entirely. */
+    TEST_F(NbrMgrTest, DelStaticNeighSkipsNetlinkWhenInterfaceGone)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        injectNeighConfigEvent(nbrmgr, "Vlan1000|192.168.0.50", DEL_COMMAND,
+                               {{"neigh", "AA:BB:CC:DD:EE:FF"}, {"family", "IPv4"}});
+
+        EXPECT_TRUE(capturedNeighborRequests.empty());
+        EXPECT_EQ(pendingNeighConfigTasks(nbrmgr, "Vlan1000|192.168.0.50"), 0u);
+    }
+
+    /*
+     * Interface IP change driven reconciliation: an effective prefix
+     * appearing on the interface re-applies a configured static neighbor.
+     */
+    TEST_F(NbrMgrTest, StateIntfSetReappliesStaticNeigh)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        markIntfReady("Vlan1000");
+        setStaticNeighConfig("Vlan1000", "192.168.0.50", "AA:BB:CC:DD:EE:FF");
+        addIntfPrefix("Vlan1000", "192.168.0.1/24");
+
+        injectStateIntfEvent(nbrmgr, "Vlan1000|192.168.0.1/24", SET_COMMAND);
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 1u);
+        EXPECT_EQ(capturedNeighborRequests[0].messageType, RTM_NEWNEIGH);
+        EXPECT_EQ(capturedNeighborRequests[0].state, NUD_PERMANENT);
+        EXPECT_EQ(capturedNeighborRequests[0].family, AF_INET);
+    }
+
+    /* No subnet support yet: the interface IP change must not program. */
+    TEST_F(NbrMgrTest, StateIntfSetSkipsWithoutSubnetSupport)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        markIntfReady("Vlan1000");
+        setStaticNeighConfig("Vlan1000", "192.168.0.50", "AA:BB:CC:DD:EE:FF");
+        addIntfPrefix("Vlan1000", "10.0.0.1/24");
+
+        injectStateIntfEvent(nbrmgr, "Vlan1000|10.0.0.1/24", SET_COMMAND);
+
+        EXPECT_TRUE(capturedNeighborRequests.empty());
+    }
+
+    /*
+     * Interface IP removal withdraws the static neighbor that lost its
+     * subnet support.
+     */
+    TEST_F(NbrMgrTest, StateIntfDelWithdrawsStaticNeigh)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        markIntfReady("Vlan1000");
+        setStaticNeighConfig("Vlan1000", "192.168.0.50", "AA:BB:CC:DD:EE:FF");
+        addIntfPrefix("Vlan1000", "192.168.0.1/24");
+        removeIntfPrefix("Vlan1000", "192.168.0.1/24");
+
+        injectStateIntfEvent(nbrmgr, "Vlan1000|192.168.0.1/24", DEL_COMMAND);
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 1u);
+        EXPECT_EQ(capturedNeighborRequests[0].messageType, RTM_DELNEIGH);
+        EXPECT_EQ(capturedNeighborRequests[0].family, AF_INET);
+    }
+
+    /* Another effective prefix on the interface still backs the neighbor. */
+    TEST_F(NbrMgrTest, StateIntfDelKeepsNeighWithOtherSubnetSupport)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        markIntfReady("Vlan1000");
+        setStaticNeighConfig("Vlan1000", "192.168.0.50", "AA:BB:CC:DD:EE:FF");
+        addIntfPrefix("Vlan1000", "192.168.0.1/24");
+        addIntfPrefix("Vlan1000", "192.168.0.2/24");
+        removeIntfPrefix("Vlan1000", "192.168.0.1/24");
+
+        injectStateIntfEvent(nbrmgr, "Vlan1000|192.168.0.1/24", DEL_COMMAND);
+
+        EXPECT_TRUE(capturedNeighborRequests.empty());
+    }
+
+    /* With the config removed, interface IP changes must not act on it. */
+    TEST_F(NbrMgrTest, StateIntfDelSkipsWhenConfigRemoved)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        markIntfReady("Vlan1000");
+        removeIntfPrefix("Vlan1000", "192.168.0.1/24");
+
+        injectStateIntfEvent(nbrmgr, "Vlan1000|192.168.0.1/24", DEL_COMMAND);
+
+        EXPECT_TRUE(capturedNeighborRequests.empty());
+    }
+
+    /*
+     * One doTask round carrying several interface IP events (initial dump,
+     * multiple IPs moving at once) must re-apply a static entry only once.
+     */
+    TEST_F(NbrMgrTest, StateIntfBatchDeduplicatesReapply)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        markIntfReady("Vlan1000");
+        setStaticNeighConfig("Vlan1000", "192.168.0.50", "AA:BB:CC:DD:EE:FF");
+        addIntfPrefix("Vlan1000", "192.168.0.1/24");
+        addIntfPrefix("Vlan1000", "192.168.0.2/24");
+
+        auto executor = nbrmgr.getExecutor(STATE_INTERFACE_TABLE_NAME);
+        ASSERT_NE(executor, nullptr);
+        auto consumer = dynamic_cast<Consumer *>(executor);
+        ASSERT_NE(consumer, nullptr);
+
+        swss::KeyOpFieldsValuesTuple kco1;
+        kfvKey(kco1) = "Vlan1000|192.168.0.1/24";
+        kfvOp(kco1) = SET_COMMAND;
+        consumer->m_toSync.erase("Vlan1000|192.168.0.1/24");
+        consumer->m_toSync.emplace("Vlan1000|192.168.0.1/24", kco1);
+
+        swss::KeyOpFieldsValuesTuple kco2;
+        kfvKey(kco2) = "Vlan1000|192.168.0.2/24";
+        kfvOp(kco2) = SET_COMMAND;
+        consumer->m_toSync.erase("Vlan1000|192.168.0.2/24");
+        consumer->m_toSync.emplace("Vlan1000|192.168.0.2/24", kco2);
+
+        nbrmgr.doTask(*consumer);
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 1u);
+        EXPECT_EQ(capturedNeighborRequests[0].messageType, RTM_NEWNEIGH);
+        EXPECT_EQ(capturedNeighborRequests[0].state, NUD_PERMANENT);
     }
 }
