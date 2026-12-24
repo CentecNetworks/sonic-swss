@@ -40,7 +40,6 @@ private:
     void doResolveNeighTask(Consumer &consumer);
     void doKernelFailedNeighTask(Consumer &consumer);
     void doSetNeighTask(Consumer &consumer);
-    void doTask(Consumer &consumer);
     void doStateSystemNeighTask(Consumer &consumer);
     void doStateIntfTableTask(Consumer &consumer);
     void doStatePortTableTask(Consumer &consumer);
